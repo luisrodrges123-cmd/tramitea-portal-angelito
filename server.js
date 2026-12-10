@@ -133,8 +133,9 @@ async function route(req, res) {
   if (req.method === 'GET' && p === '/') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(require('node:fs').readFileSync(path.join(__dirname, 'public', 'index.html'))); }
   if (req.method === 'GET' && p.startsWith('/')) {
     const file = p === '/' ? 'index.html' : path.basename(p);
-    const mime = file.endsWith('.css') ? 'text/css; charset=utf-8' : file.endsWith('.js') ? 'text/javascript; charset=utf-8' : null;
-    if (mime && ['app.js','styles.css'].includes(file)) { res.writeHead(200, { 'content-type': mime, 'cache-control': 'no-cache' }); return res.end(require('node:fs').readFileSync(path.join(__dirname, 'public', file))); }
+    const staticTypes = { 'app.js':'text/javascript; charset=utf-8', 'styles.css':'text/css; charset=utf-8', 'logo.jpeg':'image/jpeg' };
+    const mime = staticTypes[file];
+    if (mime) { res.writeHead(200, { 'content-type': mime, 'cache-control': file === 'logo.jpeg' ? 'public, max-age=86400' : 'no-cache' }); return res.end(require('node:fs').readFileSync(path.join(__dirname, 'public', file))); }
   }
   if (req.method === 'POST' && p === '/api/auth/register') {
     const b = await body(req); const name = String(b.name || '').trim(); const email = String(b.email || '').trim().toLowerCase();
