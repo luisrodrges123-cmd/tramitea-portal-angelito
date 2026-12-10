@@ -28,7 +28,7 @@ async function init() {
     );
     CREATE TABLE IF NOT EXISTS orders (
       id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), service_id BIGINT NOT NULL REFERENCES services(id),
-      service_name TEXT NOT NULL, details JSONB NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending'
+      service_name TEXT NOT NULL, external_order_id TEXT, details JSONB NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending','processing','completed','failed','cancelled')),
       credits NUMERIC(12,2) NOT NULL, admin_note TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
@@ -37,7 +37,9 @@ async function init() {
       amount NUMERIC(12,2) NOT NULL, kind TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', actor_id BIGINT REFERENCES users(id),
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS external_order_id TEXT;
     CREATE INDEX IF NOT EXISTS orders_user_created_idx ON orders(user_id, created_at DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS orders_user_external_order_idx ON orders(user_id, external_order_id) WHERE external_order_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS ledger_user_created_idx ON credit_ledger(user_id, created_at DESC);
   `);
   if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
@@ -145,19 +147,23 @@ async function route(req, res) {
     return send(res, 200, { orders: r.rows.map(x => ({ id:x.id,userId:x.user_id,customerName:x.customer_name,serviceId:x.service_id,serviceName:x.service_name,details:x.details,status:x.status,credits:Number(x.credits),adminNote:x.admin_note,createdAt:x.created_at,updatedAt:x.updated_at })) });
   }
   if (req.method === 'POST' && p === '/api/orders') {
-    const b = await body(req); const conn = await pool.connect();
+    const b = await body(req); const externalOrderId=String(b.external_order_id||'');
+    if(!/^[a-zA-Z0-9_-]{1,128}$/.test(externalOrderId)) return send(res,400,{error:'Falta un externalOrderId único (1–128 letras, números, guion o guion bajo).'});
+    const conn = await pool.connect();
     try {
       await conn.query('BEGIN');
+      const account = await conn.query('SELECT balance FROM users WHERE id=$1 FOR UPDATE', [user.id]);
+      const duplicate = await conn.query('SELECT id FROM orders WHERE user_id=$1 AND external_order_id=$2', [user.id,externalOrderId]);
+      if(duplicate.rowCount){await conn.query('COMMIT');return send(res,200,{ok:true,orderId:duplicate.rows[0].id,duplicate:true});}
       const service = await conn.query('SELECT * FROM services WHERE id=$1 AND active=TRUE FOR SHARE', [b.serviceId]);
       if (!service.rowCount) { await conn.query('ROLLBACK'); return send(res, 404, { error: 'Servicio no disponible.' }); }
-      const account = await conn.query('SELECT balance FROM users WHERE id=$1 FOR UPDATE', [user.id]);
       const price = Number(service.rows[0].price);
       if (Number(account.rows[0].balance) < price) { await conn.query('ROLLBACK'); return send(res, 402, { error: 'Créditos insuficientes.' }); }
       const details = b.details && typeof b.details === 'object' && !Array.isArray(b.details) ? b.details : {};
-      const order = await conn.query("INSERT INTO orders(user_id,service_id,service_name,details,credits) VALUES($1,$2,$3,$4,$5) RETURNING id", [user.id,service.rows[0].id,service.rows[0].name,JSON.stringify(details),price]);
+      const order = await conn.query("INSERT INTO orders(user_id,service_id,service_name,external_order_id,details,credits) VALUES($1,$2,$3,$4,$5,$6) RETURNING id", [user.id,service.rows[0].id,service.rows[0].name,externalOrderId,JSON.stringify(details),price]);
       await conn.query('UPDATE users SET balance=balance-$1 WHERE id=$2',[price,user.id]);
       await conn.query("INSERT INTO credit_ledger(user_id,order_id,amount,kind,note,actor_id) VALUES($1,$2,$3,'debit',$4,$1)",[user.id,order.rows[0].id,-price,`Solicitud: ${service.rows[0].name}`]);
-      await conn.query('COMMIT'); return send(res,201,{ok:true,orderId:order.rows[0].id});
+      await conn.query('COMMIT'); return send(res,201,{ok:true,orderId:order.rows[0].id,external_order_id:externalOrderId});
     } catch(e) { await conn.query('ROLLBACK'); throw e; } finally { conn.release(); }
   }
   if (req.method === 'GET' && p === '/api/ledger') {
@@ -200,9 +206,23 @@ async function route(req, res) {
 }
 
 const attempts=new Map();
+const apiRateBuckets=new Map();
+function rateLimited(req,res,pathName){
+  if(!pathName.startsWith('/api/'))return false;
+  const forwarded=process.env.NODE_ENV==='production'?(req.headers['x-forwarded-for']||'').split(',').at(-1).trim():'';
+  const ip=forwarded||req.socket.remoteAddress||'unknown',now=Date.now(),windowMs=15*60*1000,windowStart=Math.floor(now/windowMs)*windowMs,limit=600;
+  let bucket=apiRateBuckets.get(ip);if(!bucket||bucket.windowStart!==windowStart)bucket={windowStart,count:0};
+  const reset=Math.max(1,Math.ceil((windowStart+windowMs-now)/1000));
+  res.setHeader('RateLimit-Limit',String(limit));res.setHeader('RateLimit-Reset',String(reset));
+  if(bucket.count>=limit){res.setHeader('RateLimit-Remaining','0');send(res,429,{error:'Demasiadas solicitudes. Espera y vuelve a intentar.'},{'retry-after':String(reset)});return true;}
+  bucket.count++;apiRateBuckets.set(ip,bucket);res.setHeader('RateLimit-Remaining',String(limit-bucket.count));
+  if(apiRateBuckets.size>5000)for(const [key,value] of apiRateBuckets)if(value.windowStart!==windowStart)apiRateBuckets.delete(key);
+  return false;
+}
 const server=http.createServer(async(req,res)=>{
   res.setHeader('x-frame-options','DENY'); res.setHeader('referrer-policy','strict-origin-when-cross-origin'); res.setHeader('content-security-policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
   const pathName=new URL(req.url,`http://${req.headers.host||'localhost'}`).pathname;
+  if(rateLimited(req,res,pathName))return;
   if(req.method==='POST'&&['/api/auth/login','/api/auth/register'].includes(pathName)){
     const forwarded=process.env.NODE_ENV==='production'?(req.headers['x-forwarded-for']||'').split(',').at(-1).trim():'';
     const ip=forwarded||req.socket.remoteAddress||'unknown',now=Date.now(),prior=attempts.get(ip)||[];const recent=prior.filter(t=>now-t<15*60*1000);

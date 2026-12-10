@@ -18,6 +18,8 @@ Render cobra por los recursos de pago especificados en `render.yaml`. Revisa los
 - Los operadores pueden revisar solicitudes y actualizar su estado, pero no gestionar usuarios ni el catálogo.
 - El administrador puede usar **Verificar firma** para comparar manualmente `X-DocMX-Signature` con un cuerpo crudo. El cálculo HMAC se hace en el navegador y no se envía al servidor.
 - Al crear una solicitud, el saldo se valida y descuenta en la misma transacción que registra el pedido.
+- Cada envío de solicitud usa un `external_order_id` idempotente por usuario; reintentar con el mismo folio devuelve la orden existente sin cobrar otra vez.
+- Las rutas API exponen `RateLimit-Limit`, `RateLimit-Remaining` y `RateLimit-Reset`, con un límite de 600 solicitudes por ventana de 15 minutos por IP.
 - Si un operador marca la solicitud como `Fallida` o `Cancelada`, el saldo se devuelve una sola vez y queda en el historial. `Completada` y `En proceso` no hacen ajustes al saldo.
 - El registro está abierto y siempre crea cuentas `user`; el rol de administrador solo se asigna desde la configuración inicial o por un administrador existente.
 - La asignación de créditos es manual. No se incluye pasarela de pago, integración con proveedores externos ni carga de documentos.
