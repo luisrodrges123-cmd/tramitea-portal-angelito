@@ -15,7 +15,7 @@ Portal web de solicitudes con registro, roles (`user`, `operator`, `admin`), cr�
 ## Integración DocMX
 
 - El servidor llama `GET /api/b2b/services` y `GET /api/b2b/balance` con `X-API-Key`. La sincronización actualiza nombre, categoría, precio MXN, tiempo, ID del proveedor y campos del formulario. Los servicios de DocMX que ya no aparecen se desactivan en el portal.
-- Cada servicio sincronizado presenta los campos definidos por DocMX. El formulario exige autorización del titular antes de enviar datos.
+- Cada servicio sincronizado presenta los campos definidos por DocMX. Los avisos que se copian desde DocMX se muestran en la campana y se administran en **Anuncios**.
 - La importación de CSV/JSON admite hasta 1000 servicios DocMX, conserva `required_fields` y actualiza servicios ya importados para completar sus campos.
 - En **Administración → Catálogo**, el administrador puede cambiar el precio al cliente por servicio, ver el precio DocMX y restablecerlo al precio vigente del proveedor. Los precios personalizados sobreviven a nuevas sincronizaciones.
 - Al solicitar un servicio, el portal valida créditos y registra el folio en PostgreSQL antes de llamar `POST /api/b2b/orders`. Envía un `external_order_id` estable al proveedor; un reintento conserva ese folio para que DocMX devuelva la orden existente en lugar de cobrar de nuevo.
@@ -31,7 +31,7 @@ Portal web de solicitudes con registro, roles (`user`, `operator`, `admin`), cr�
 
 - El administrador administra usuarios, roles, catálogo y créditos. Los operadores pueden revisar solicitudes del portal.
 - El registro crea cuentas `user` con saldo inicial cero. No hay pasarela de pago; los créditos se asignan manualmente.
-- Los formularios muestran un aviso de autorización antes de almacenar y enviar datos. Configura una política de privacidad y limita el acceso a las cuentas operativas.
+- Los formularios informan que los datos se guardan en el historial y limitan su acceso según los roles. Configura una política de privacidad y concede acceso solo a las cuentas operativas necesarias.
 
 ## Desarrollo local
 

@@ -59,6 +59,19 @@ async function init() {
     CREATE INDEX IF NOT EXISTS orders_user_created_idx ON orders(user_id, created_at DESC);
     CREATE UNIQUE INDEX IF NOT EXISTS orders_user_external_order_idx ON orders(user_id, external_order_id) WHERE external_order_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS ledger_user_created_idx ON credit_ledger(user_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS announcements (
+      id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL, message TEXT NOT NULL,
+      severity TEXT NOT NULL DEFAULT 'info' CHECK (severity IN ('info','warning','urgent')),
+      source TEXT NOT NULL DEFAULT 'DocMX', source_key TEXT UNIQUE,
+      active BOOLEAN NOT NULL DEFAULT TRUE, created_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS announcements_active_created_idx ON announcements(active, created_at DESC);
+    INSERT INTO announcements(source_key,title,message,severity,source,active,created_at) VALUES
+      ('docmx-infonavit-2026-12-09','Infonavit intermitente','Los servicios de Infonavit pueden estar lentos. Toma tus precauciones.','info','DocMX',TRUE,'2026-12-09 10:55:00-07'),
+      ('docmx-sat-2026-12-08','SAT lento','El SAT se encuentra lento debido a eventos de convivencia. Gracias por tu comprensión.','info','DocMX',TRUE,'2026-12-08 10:00:00-07'),
+      ('docmx-semanas-2026-11-30','Semanas subdelegación','Las semanas cotizadas de Subdelegación están saturadas. Gracias por tu comprensión.','info','DocMX',TRUE,'2026-11-30 13:43:00-07')
+    ON CONFLICT (source_key) DO NOTHING;
   `);
   if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
     if (process.env.ADMIN_PASSWORD.length < 14) throw new Error('ADMIN_PASSWORD debe tener al menos 14 caracteres.');
@@ -153,7 +166,7 @@ function validateOrderDetails(service, details) {
   const type = serviceFormType(service);
   const fields=Array.isArray(service.form_fields)?service.form_fields:[];
   if (!type&&!fields.length) return service.provider_service_id?'Este servicio todavía no tiene campos sincronizados; no se envió ni cobró la solicitud.':null;
-  if (!details || details.consent !== true || !details.formData || typeof details.formData !== 'object'||Array.isArray(details.formData)) return 'Confirma que tienes autorización del titular para compartir estos datos.';
+  if (!details || !details.formData || typeof details.formData !== 'object'||Array.isArray(details.formData)) return 'Completa los campos requeridos del servicio.';
   const f = details.formData;
   if(fields.length){for(const field of fields){const value=String(f[field.key]??'').trim();if(field.required&&value.length===0)return`Falta el campo ${field.label}.`;if(value.length>field.maxLength)return`El campo ${field.label} supera ${field.maxLength} caracteres.`;if(!value)continue;const key=field.key.toLowerCase();if(key==='curp'&&!/^[A-Z0-9]{18}$/i.test(value))return'La CURP debe tener 18 caracteres alfanuméricos.';if(key==='rfc'&&!/^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/i.test(value))return'El RFC debe tener 12 o 13 caracteres con formato válido.';if(key==='idcif'&&!/^[A-Z0-9]{11}$/i.test(value))return'El IdCIF debe tener 11 caracteres alfanuméricos.';if(key==='nss'&&!/^\d{11}$/.test(value))return'El NSS debe tener 11 dígitos.';if(field.type==='email'&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value))return`El correo del campo ${field.label} no es válido.`;}return null;}
   if (!type) return null;
@@ -240,6 +253,28 @@ async function route(req, res) {
   if (req.method === 'GET' && p === '/api/auth/me') return user ? send(res, 200, { user }) : send(res, 401, { error: 'Inicia sesión.' });
   if (!user) return send(res, 401, { error: 'Inicia sesión para continuar.' });
 
+  if (req.method === 'GET' && p === '/api/announcements') {
+    const result=await pool.query('SELECT id,title,message,severity,source,active,created_at,updated_at FROM announcements WHERE active=TRUE ORDER BY created_at DESC,id DESC');
+    return send(res,200,{announcements:result.rows.map(x=>({id:x.id,title:x.title,message:x.message,severity:x.severity,source:x.source,active:x.active,createdAt:x.created_at,updatedAt:x.updated_at}))});
+  }
+  if (user.role==='admin' && req.method==='GET' && p==='/api/admin/announcements') {
+    const result=await pool.query('SELECT id,title,message,severity,source,active,created_at,updated_at FROM announcements ORDER BY created_at DESC,id DESC');
+    return send(res,200,{announcements:result.rows.map(x=>({id:x.id,title:x.title,message:x.message,severity:x.severity,source:x.source,active:x.active,createdAt:x.created_at,updatedAt:x.updated_at}))});
+  }
+  if (user.role==='admin' && req.method==='POST' && p==='/api/admin/announcements') {
+    const b=await body(req),title=String(b.title||'').trim(),message=String(b.message||'').trim(),severity=String(b.severity||'info');
+    if(!validText(title,120)||!validText(message,800)||!['info','warning','urgent'].includes(severity))return send(res,400,{error:'Escribe un título, un aviso de hasta 800 caracteres y una prioridad válida.'});
+    const result=await pool.query('INSERT INTO announcements(title,message,severity,source,active,created_by) VALUES($1,$2,$3,\'DocMX\',$4,$5) RETURNING id,title,message,severity,source,active,created_at,updated_at',[title,message,severity,b.active!==false,user.id]);
+    const x=result.rows[0];return send(res,201,{announcement:{id:x.id,title:x.title,message:x.message,severity:x.severity,source:x.source,active:x.active,createdAt:x.created_at,updatedAt:x.updated_at}});
+  }
+  if (user.role==='admin' && req.method==='PATCH' && /^\/api\/admin\/announcements\/\d+$/.test(p)) {
+    const id=p.split('/').pop(),b=await body(req),hasTitle=Object.hasOwn(b,'title'),hasMessage=Object.hasOwn(b,'message'),hasSeverity=Object.hasOwn(b,'severity'),hasActive=Object.hasOwn(b,'active');
+    const title=String(b.title||'').trim(),message=String(b.message||'').trim(),severity=String(b.severity||'');
+    if((hasTitle&&!validText(title,120))||(hasMessage&&!validText(message,800))||(hasSeverity&&!['info','warning','urgent'].includes(severity))||(hasActive&&typeof b.active!=='boolean'))return send(res,400,{error:'Revisa el título, el aviso, la prioridad o su estado.'});
+    if(!hasTitle&&!hasMessage&&!hasSeverity&&!hasActive)return send(res,400,{error:'No hay cambios para guardar.'});
+    const result=await pool.query('UPDATE announcements SET title=COALESCE($1,title),message=COALESCE($2,message),severity=COALESCE($3,severity),active=COALESCE($4,active),updated_at=NOW() WHERE id=$5 RETURNING id,title,message,severity,source,active,created_at,updated_at',[hasTitle?title:null,hasMessage?message:null,hasSeverity?severity:null,hasActive?b.active:null,id]);
+    if(!result.rowCount)return send(res,404,{error:'Anuncio no encontrado.'});const x=result.rows[0];return send(res,200,{announcement:{id:x.id,title:x.title,message:x.message,severity:x.severity,source:x.source,active:x.active,createdAt:x.created_at,updatedAt:x.updated_at}});
+  }
   if(user.role==='admin'&&req.method==='GET'&&p==='/api/admin/docmx/balance'){
     try{return send(res,200,{balance:await docmxRequest('/api/b2b/balance')})}catch(err){return send(res,err.status===429?429:502,{error:err.message,retry_after:err.retryAfter||0},err.retryAfter?{'retry-after':String(err.retryAfter)}:{})}
   }
