@@ -12,7 +12,6 @@ if (!SECRET || SECRET.length < 32) throw new Error('SESSION_SECRET debe tener al
 const ROLES = ['user', 'operator', 'admin'];
 const STATUSES = ['pending', 'processing', 'completed', 'failed', 'cancelled'];
 const IMPORT_CATEGORIES = new Map([['orientacion','Orientación'],['asesoria','Asesoría'],['apoyo administrativo','Apoyo administrativo'],['citas oficiales','Citas oficiales'],['seguimiento','Seguimiento']]);
-const FORBIDDEN_IMPORT_TERMS = /(acta|certificad|t[ií]tulo|diploma|permiso|placa|licencia|c[eé]dula|constancia|curp|rfc|\bnss\b|\bimss\b|infonavit|afore|contrase[nñ]a|password|desbloque|reseteo|cuenta|antecedentes|no penales|m[eé]dic|salud|sindo|sistrap|\bcfe\b|saldo|cr[eé]dito|gen[eé]ric|timbrad|foliad|original)/i;
 
 async function init() {
   await pool.query(`
@@ -199,7 +198,6 @@ async function route(req, res) {
       if(isProviderFormat&&(!validText(providerServiceId,140)||currency!=='MXN'))return send(res,400,{error:`Fila ${i+1}: service_id es obligatorio y currency debe ser MXN.`});
       if(!category)return send(res,400,{error:`Fila ${i+1}: categoría no permitida.`});
       if(!validText(description,500)||!validText(eta,80)||!Number.isFinite(price)||price<0||price>100000)return send(res,400,{error:`Fila ${i+1}: descripción, tiempo o precio inválido.`});
-      if(FORBIDDEN_IMPORT_TERMS.test(`${name} ${category} ${description}`))return send(res,400,{error:`Fila ${i+1}: solo se aceptan servicios de orientación y apoyo administrativo; se excluyen emisión de documentos, acceso a cuentas y consultas de registros sensibles.`});
       services.push({providerServiceId:providerServiceId||null,name,category,description,eta,price});
     }
     const conn=await pool.connect();let imported=0,skipped=0;
