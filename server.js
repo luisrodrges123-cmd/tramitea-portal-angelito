@@ -106,6 +106,25 @@ async function auth(req) {
 function requireRole(user, roles) { return user && roles.includes(user.role); }
 function validEmail(email) { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '')); }
 function validText(value, max = 160) { return typeof value === 'string' && value.trim().length > 0 && value.trim().length <= max; }
+function serviceFormType(service) {
+  const id = String(service.provider_service_id || '').toLowerCase();
+  const name = String(service.name || '').toLowerCase();
+  if (id === 'acta-nacimiento-730' || name.includes('acta de nacimiento')) return 'curp';
+  if (id.includes('constancia-fiscal') || (name.includes('constancia') && name.includes('fiscal'))) return 'rfc-idcif';
+  return null;
+}
+function validateOrderDetails(service, details) {
+  const type = serviceFormType(service);
+  if (!type) return null;
+  if (!details || details.consent !== true || !details.formData || typeof details.formData !== 'object') return 'Confirma que tienes autorización del titular para compartir estos datos.';
+  const f = details.formData;
+  if (type === 'curp' && !/^[A-Z0-9]{18}$/.test(String(f.curp || '').toUpperCase())) return 'La CURP debe tener 18 caracteres alfanuméricos.';
+  if (type === 'rfc-idcif') {
+    if (!/^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/.test(String(f.rfc || '').toUpperCase())) return 'El RFC debe tener 12 o 13 caracteres con formato válido.';
+    if (!/^[A-Z0-9]{11}$/.test(String(f.idcif || '').toUpperCase())) return 'El IdCIF debe tener 11 caracteres alfanuméricos.';
+  }
+  return null;
+}
 
 async function route(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -138,7 +157,7 @@ async function route(req, res) {
   if (!user) return send(res, 401, { error: 'Inicia sesión para continuar.' });
 
   if (req.method === 'GET' && p === '/api/services') {
-    const r = await pool.query('SELECT id,name,category,description,price,eta FROM services WHERE active=TRUE ORDER BY category,name');
+    const r = await pool.query('SELECT id,name,category,description,price,eta,provider_service_id FROM services WHERE active=TRUE ORDER BY category,name');
     return send(res, 200, { services: r.rows.map(x => ({ ...x, price: Number(x.price) })) });
   }
   if (req.method === 'GET' && p === '/api/orders') {
@@ -159,14 +178,46 @@ async function route(req, res) {
       if(duplicate.rowCount){await conn.query('COMMIT');return send(res,200,{ok:true,orderId:duplicate.rows[0].id,duplicate:true});}
       const service = await conn.query('SELECT * FROM services WHERE id=$1 AND active=TRUE FOR SHARE', [b.serviceId]);
       if (!service.rowCount) { await conn.query('ROLLBACK'); return send(res, 404, { error: 'Servicio no disponible.' }); }
+      const details = b.details && typeof b.details === 'object' && !Array.isArray(b.details) ? b.details : {};
+      const detailsError = validateOrderDetails(service.rows[0], details);
+      if (detailsError) { await conn.query('ROLLBACK'); return send(res,400,{error:detailsError}); }
       const price = Number(service.rows[0].price);
       if (Number(account.rows[0].balance) < price) { await conn.query('ROLLBACK'); return send(res, 402, { error: 'Créditos insuficientes.' }); }
-      const details = b.details && typeof b.details === 'object' && !Array.isArray(b.details) ? b.details : {};
       const order = await conn.query("INSERT INTO orders(user_id,service_id,service_name,external_order_id,details,credits) VALUES($1,$2,$3,$4,$5,$6) RETURNING id", [user.id,service.rows[0].id,service.rows[0].name,externalOrderId,JSON.stringify(details),price]);
       await conn.query('UPDATE users SET balance=balance-$1 WHERE id=$2',[price,user.id]);
       await conn.query("INSERT INTO credit_ledger(user_id,order_id,amount,kind,note,actor_id) VALUES($1,$2,$3,'debit',$4,$1)",[user.id,order.rows[0].id,-price,`Solicitud: ${service.rows[0].name}`]);
       await conn.query('COMMIT'); return send(res,201,{ok:true,orderId:order.rows[0].id,external_order_id:externalOrderId});
     } catch(e) { await conn.query('ROLLBACK'); throw e; } finally { conn.release(); }
+  }
+  if (req.method === 'POST' && p === '/api/orders/batch') {
+    const b=await body(req);
+    if(!Array.isArray(b.orders)||b.orders.length<2||b.orders.length>10)return send(res,400,{error:'Un lote debe incluir entre 2 y 10 registros.'});
+    const items=b.orders;
+    if(items.some(x=>!x||!/^\d+$/.test(String(x.serviceId))||! /^[a-zA-Z0-9_-]{1,128}$/.test(String(x.external_order_id||'')))||new Set(items.map(x=>x.external_order_id)).size!==items.length)return send(res,400,{error:'Cada registro necesita servicio y folio único válido.'});
+    if(new Set(items.map(x=>String(x.serviceId))).size!==1)return send(res,400,{error:'Todos los registros del lote deben ser del mismo servicio.'});
+    const conn=await pool.connect();
+    try{
+      await conn.query('BEGIN');
+      const account=await conn.query('SELECT balance FROM users WHERE id=$1 FOR UPDATE',[user.id]);
+      const ids=items.map(x=>x.external_order_id);
+      const duplicate=await conn.query('SELECT id,external_order_id FROM orders WHERE user_id=$1 AND external_order_id=ANY($2::text[])',[user.id,ids]);
+      if(duplicate.rowCount===items.length){const byId=new Map(duplicate.rows.map(x=>[x.external_order_id,x.id]));await conn.query('COMMIT');return send(res,200,{ok:true,duplicate:true,orderIds:ids.map(x=>byId.get(x))});}
+      if(duplicate.rowCount){await conn.query('ROLLBACK');return send(res,409,{error:'El lote quedó parcialmente registrado; revisa tus solicitudes antes de reintentarlo.'});}
+      const service=await conn.query('SELECT * FROM services WHERE id=$1 AND active=TRUE FOR SHARE',[items[0].serviceId]);
+      if(!service.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Servicio no disponible.'});}
+      const details=items.map(x=>x.details&&typeof x.details==='object'&&!Array.isArray(x.details)?x.details:{});
+      for(const d of details){const err=validateOrderDetails(service.rows[0],d);if(err){await conn.query('ROLLBACK');return send(res,400,{error:err});}}
+      const price=Number(service.rows[0].price),total=price*items.length;
+      if(Number(account.rows[0].balance)<total){await conn.query('ROLLBACK');return send(res,402,{error:'Saldo insuficiente para todo el lote.',balance:Number(account.rows[0].balance),required:total});}
+      const orderIds=[];
+      for(let i=0;i<items.length;i++){
+        const order=await conn.query("INSERT INTO orders(user_id,service_id,service_name,external_order_id,details,credits) VALUES($1,$2,$3,$4,$5,$6) RETURNING id",[user.id,service.rows[0].id,service.rows[0].name,items[i].external_order_id,JSON.stringify(details[i]),price]);
+        orderIds.push(order.rows[0].id);
+        await conn.query("INSERT INTO credit_ledger(user_id,order_id,amount,kind,note,actor_id) VALUES($1,$2,$3,'debit',$4,$1)",[user.id,order.rows[0].id,-price,`Solicitud: ${service.rows[0].name}`]);
+      }
+      await conn.query('UPDATE users SET balance=balance-$1 WHERE id=$2',[total,user.id]);
+      await conn.query('COMMIT');return send(res,201,{ok:true,orderIds,total});
+    }catch(e){await conn.query('ROLLBACK');throw e;}finally{conn.release();}
   }
   if (req.method === 'GET' && p === '/api/ledger') {
     const targetId = requireRole(user,['admin']) && url.searchParams.get('userId') ? url.searchParams.get('userId') : user.id;

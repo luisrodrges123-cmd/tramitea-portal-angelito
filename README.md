@@ -18,6 +18,7 @@ Render cobra por los recursos de pago especificados en `render.yaml`. Revisa los
 - En **Administración → Catálogo**, puede importar hasta 100 servicios desde CSV o JSON con vista previa. Admite `name,category,description,price,eta` o el formato `service_id,name,price,currency,estimated_time` (MXN); para este último se asignan categoría y descripción predeterminadas y se conserva el ID externo. Cuando el formato B2B omite `estimated_time`, el catálogo muestra `Por confirmar`; el ID externo se conserva para identificar duplicados.
 - Los operadores pueden revisar solicitudes y actualizar su estado, pero no gestionar usuarios ni el catálogo.
 - El administrador puede usar **Verificar firma** para comparar manualmente `X-DocMX-Signature` con un cuerpo crudo. El cálculo HMAC se hace en el navegador y no se envía al servidor.
+- Las actas de nacimiento piden CURP; las constancias fiscales piden RFC e IdCIF. La pantalla permite enviar hasta 10 registros en lote como solicitudes separadas, con consentimiento y cobro atómico del total.
 - Al crear una solicitud, el saldo se valida y descuenta en la misma transacción que registra el pedido.
 - Cada envío de solicitud usa un `external_order_id` idempotente por usuario; reintentar con el mismo folio devuelve la orden existente sin cobrar otra vez.
 - Las rutas API exponen `RateLimit-Limit`, `RateLimit-Remaining` y `RateLimit-Reset`, con un límite de 600 solicitudes por ventana de 15 minutos por IP.
