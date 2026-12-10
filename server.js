@@ -1,9 +1,11 @@
 const http = require('node:http');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const dns = require('node:dns');
 const { promisify } = require('node:util');
 const { Pool } = require('pg');
 
+dns.setDefaultResultOrder('ipv4first');
 const scrypt = promisify(crypto.scrypt);
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : undefined, max: 10 });
 const PORT = Number(process.env.PORT || 3000);
@@ -24,15 +26,19 @@ async function init() {
     CREATE TABLE IF NOT EXISTS services (
       id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'General',
       description TEXT NOT NULL DEFAULT '', price NUMERIC(12,2) NOT NULL CHECK (price >= 0),
-      eta TEXT NOT NULL DEFAULT '1–3 días hábiles', provider_service_id TEXT, active BOOLEAN NOT NULL DEFAULT TRUE,
+      eta TEXT NOT NULL DEFAULT '1–3 días hábiles', provider_service_id TEXT, form_fields JSONB NOT NULL DEFAULT '[]', active BOOLEAN NOT NULL DEFAULT TRUE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     ALTER TABLE services ADD COLUMN IF NOT EXISTS provider_service_id TEXT;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS form_fields JSONB NOT NULL DEFAULT '[]';
+    CREATE UNIQUE INDEX IF NOT EXISTS services_provider_service_id_idx ON services(provider_service_id) WHERE provider_service_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS orders (
       id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), service_id BIGINT NOT NULL REFERENCES services(id),
       service_name TEXT NOT NULL, external_order_id TEXT, details JSONB NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending'
         CHECK (status IN ('pending','processing','completed','failed','cancelled')),
-      credits NUMERIC(12,2) NOT NULL, admin_note TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      credits NUMERIC(12,2) NOT NULL, admin_note TEXT NOT NULL DEFAULT '', provider_order_id TEXT, provider_external_order_id TEXT,
+      provider_error TEXT NOT NULL DEFAULT '', document_url TEXT, documents JSONB NOT NULL DEFAULT '[]', provider_checked_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE TABLE IF NOT EXISTS credit_ledger (
       id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), order_id BIGINT REFERENCES orders(id),
@@ -40,6 +46,14 @@ async function init() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     ALTER TABLE orders ADD COLUMN IF NOT EXISTS external_order_id TEXT;
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS provider_order_id TEXT;
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS provider_external_order_id TEXT;
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS provider_error TEXT NOT NULL DEFAULT '';
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS document_url TEXT;
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS documents JSONB NOT NULL DEFAULT '[]';
+    ALTER TABLE orders ADD COLUMN IF NOT EXISTS provider_checked_at TIMESTAMPTZ;
+    CREATE UNIQUE INDEX IF NOT EXISTS orders_provider_order_id_idx ON orders(provider_order_id) WHERE provider_order_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS orders_provider_external_order_idx ON orders(provider_external_order_id) WHERE provider_external_order_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS orders_user_created_idx ON orders(user_id, created_at DESC);
     CREATE UNIQUE INDEX IF NOT EXISTS orders_user_external_order_idx ON orders(user_id, external_order_id) WHERE external_order_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS ledger_user_created_idx ON credit_ledger(user_id, created_at DESC);
@@ -96,7 +110,10 @@ async function body(req) {
   let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 1_000_000) throw Object.assign(new Error('Solicitud demasiado grande.'), { status: 413 }); }
   return raw ? JSON.parse(raw) : {};
 }
+async function rawBody(req) { const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>1_000_000)throw Object.assign(new Error('Cuerpo demasiado grande.'),{status:413});chunks.push(chunk);}return Buffer.concat(chunks); }
 const cleanUser = ({ id, name, email, role, balance, active, created_at }) => ({ id, name, email, role, balance: Number(balance), active, createdAt: created_at });
+function publicOrder(x){return{id:x.id,userId:x.user_id,customerName:x.customer_name,serviceId:x.service_id,serviceName:x.service_name,details:x.details,status:x.status,credits:Number(x.credits),adminNote:x.admin_note,external_order_id:x.external_order_id,providerOrderId:x.provider_order_id,providerExternalOrderId:x.provider_external_order_id,providerError:x.provider_error,documentUrl:x.document_url,documents:Array.isArray(x.documents)?x.documents:[],providerCheckedAt:x.provider_checked_at,isProviderOrder:Boolean(x.provider_external_order_id||x.provider_order_id),createdAt:x.created_at,updatedAt:x.updated_at};}
+async function refundLocalOrder(conn,order,note,actorId=null){const exists=await conn.query("SELECT id FROM credit_ledger WHERE order_id=$1 AND kind='refund' LIMIT 1",[order.id]);if(exists.rowCount)return false;await conn.query("INSERT INTO credit_ledger(user_id,order_id,amount,kind,note,actor_id) VALUES($1,$2,$3,'refund',$4,$5)",[order.user_id,order.id,order.credits,note,actorId]);await conn.query('UPDATE users SET balance=balance+$1 WHERE id=$2',[order.credits,order.user_id]);return true;}
 async function auth(req) {
   const session = sessionPayload(readCookie(req, 'portal_session'));
   if (!session) return null;
@@ -106,6 +123,21 @@ async function auth(req) {
 function requireRole(user, roles) { return user && roles.includes(user.role); }
 function validEmail(email) { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '')); }
 function validText(value, max = 160) { return typeof value === 'string' && value.trim().length > 0 && value.trim().length <= max; }
+class DocmxError extends Error { constructor(message,status=0,retryable=true,retryAfter=0){super(message);this.name='DocmxError';this.status=status;this.retryable=retryable;this.retryAfter=Math.max(0,Number(retryAfter)||0);} }
+async function docmxRequest(endpoint,{method='GET',body:payload}={}) {
+  const base=String(process.env.DOCMX_API_BASE||'').replace(/\/+$/,'');
+  if(!base||!process.env.DOCMX_API_KEY)throw new DocmxError('Configura DOCMX_API_BASE y DOCMX_API_KEY en Render.',503,false);
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);
+  try{
+    const response=await fetch(`${base}${endpoint}`,{method,signal:controller.signal,headers:{'X-API-Key':process.env.DOCMX_API_KEY,'ngrok-skip-browser-warning':'1',...(payload?{'content-type':'application/json'}:{})},...(payload?{body:JSON.stringify(payload)}:{})});
+    const parsed=await response.json().catch(()=>({}));
+    if(!response.ok||parsed.success===false){const message=String(parsed.error?.message||parsed.error||parsed.message||`DocMX respondió HTTP ${response.status}.`),retryAfter=Number(parsed.retry_after||response.headers.get('retry-after')||0);throw new DocmxError(message,response.status,response.status===408||response.status===429||response.status>=500,retryAfter);}
+    return parsed.data??parsed;
+  }catch(err){if(err instanceof DocmxError)throw err;throw new DocmxError('No se pudo confirmar la respuesta de DocMX. Reintenta con el mismo folio.',0,true);}finally{clearTimeout(timer);}
+}
+function normalizeProviderFields(input){let values=input;if(typeof values==='string'){try{values=JSON.parse(values)}catch{values=values.split(/[,;|]/).map(key=>key.trim()).filter(Boolean)}}if(values&&typeof values==='object'&&!Array.isArray(values))values=Object.entries(values).map(([key,value])=>typeof value==='object'&&value?{key,...value}:{key,label:String(value||key)});if(!Array.isArray(values))return[];return values.slice(0,40).map((field)=>{if(typeof field==='string')field={key:field};const key=String(field.key||field.name||field.field||field.id||'').trim();if(!/^[A-Za-z][A-Za-z0-9_]{0,49}$/.test(key))return null;const label=String(field.label||field.title||key.replace(/([a-z])([A-Z])/g,'$1 $2')).slice(0,80);const type=['email','number','tel','date'].includes(String(field.type).toLowerCase())?String(field.type).toLowerCase():'text';const rawMax=Number(field.maxLength||field.max_length||200),maxLength=Math.min(500,Math.max(1,Number.isFinite(rawMax)?rawMax:200));return{key,label,type,required:field.required!==false,maxLength,placeholder:String(field.placeholder||'').slice(0,100)}}).filter(Boolean);}
+function normalizeDocmxStatus(value){const status=String(value||'pending').toLowerCase();return STATUSES.includes(status)?status:'pending';}
+function providerFolio(userId,externalOrderId){return`portal_${crypto.createHash('sha256').update(`${userId}:${externalOrderId}`).digest('hex').slice(0,48)}`;}
 function serviceFormType(service) {
   const id = String(service.provider_service_id || '').toLowerCase();
   const name = String(service.name || '').toLowerCase();
@@ -115,15 +147,48 @@ function serviceFormType(service) {
 }
 function validateOrderDetails(service, details) {
   const type = serviceFormType(service);
-  if (!type) return null;
-  if (!details || details.consent !== true || !details.formData || typeof details.formData !== 'object') return 'Confirma que tienes autorización del titular para compartir estos datos.';
+  const fields=Array.isArray(service.form_fields)?service.form_fields:[];
+  if (!type&&!fields.length) return null;
+  if (!details || details.consent !== true || !details.formData || typeof details.formData !== 'object'||Array.isArray(details.formData)) return 'Confirma que tienes autorización del titular para compartir estos datos.';
   const f = details.formData;
+  if(fields.length){for(const field of fields){const value=String(f[field.key]??'').trim();if(field.required&&value.length===0)return`Falta el campo ${field.label}.`;if(value.length>field.maxLength)return`El campo ${field.label} supera ${field.maxLength} caracteres.`;if(!value)continue;const key=field.key.toLowerCase();if(key==='curp'&&!/^[A-Z0-9]{18}$/i.test(value))return'La CURP debe tener 18 caracteres alfanuméricos.';if(key==='rfc'&&!/^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/i.test(value))return'El RFC debe tener 12 o 13 caracteres con formato válido.';if(key==='idcif'&&!/^[A-Z0-9]{11}$/i.test(value))return'El IdCIF debe tener 11 caracteres alfanuméricos.';if(key==='nss'&&!/^\d{11}$/.test(value))return'El NSS debe tener 11 dígitos.';if(field.type==='email'&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value))return`El correo del campo ${field.label} no es válido.`;}return null;}
+  if (!type) return null;
   if (type === 'curp' && !/^[A-Z0-9]{18}$/.test(String(f.curp || '').toUpperCase())) return 'La CURP debe tener 18 caracteres alfanuméricos.';
   if (type === 'rfc-idcif') {
     if (!/^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/.test(String(f.rfc || '').toUpperCase())) return 'El RFC debe tener 12 o 13 caracteres con formato válido.';
     if (!/^[A-Z0-9]{11}$/.test(String(f.idcif || '').toUpperCase())) return 'El IdCIF debe tener 11 caracteres alfanuméricos.';
   }
   return null;
+}
+async function applyDocmxUpdate(localOrderId,providerData,{providerOrderId=null,providerExternalOrderId=null,providerError=''}={}){
+  const incoming=normalizeDocmxStatus(providerData.status),documentUrl=typeof providerData.document_url==='string'&&providerData.document_url.startsWith('https://')?providerData.document_url:null,documents=Array.isArray(providerData.documents)?providerData.documents.filter(x=>typeof x==='string'&&x.startsWith('https://')).slice(0,20):[];
+  const conn=await pool.connect();
+  try{
+    await conn.query('BEGIN');
+    const found=await conn.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE',[localOrderId]);
+    if(!found.rowCount){await conn.query('ROLLBACK');return null;}
+    const order=found.rows[0],terminal=['completed','failed','cancelled'].includes(order.status),status=terminal?order.status:incoming;
+    await conn.query('UPDATE orders SET status=$1,provider_order_id=COALESCE($2,provider_order_id),provider_external_order_id=COALESCE($3,provider_external_order_id),provider_error=$4,document_url=COALESCE($5,document_url),documents=CASE WHEN $6::jsonb <> \'[]\'::jsonb THEN $6::jsonb ELSE documents END,provider_checked_at=NOW(),updated_at=NOW() WHERE id=$7',[status,providerOrderId,providerExternalOrderId,String(providerError||providerData.error_message||'').slice(0,500),documentUrl,JSON.stringify(documents),order.id]);
+    if(['failed','cancelled'].includes(status))await refundLocalOrder(conn,order,`Reembolso automático de solicitud #${order.id}`);
+    const updated=await conn.query('SELECT id,status,provider_order_id,document_url,documents,provider_error,credits FROM orders WHERE id=$1',[order.id]);
+    await conn.query('COMMIT');return updated.rows[0];
+  }catch(err){await conn.query('ROLLBACK');throw err;}finally{conn.release();}
+}
+async function createDocmxOrderForLocal(localOrderId){
+  const found=await pool.query('SELECT o.*,s.provider_service_id FROM orders o JOIN services s ON s.id=o.service_id WHERE o.id=$1',[localOrderId]);
+  if(!found.rowCount)return null;
+  const order=found.rows[0];if(!order.provider_service_id)return null;if(order.provider_order_id||['completed','failed','cancelled'].includes(order.status))return order;
+  const providerExternalId=order.provider_external_order_id||providerFolio(order.user_id,order.external_order_id);
+  try{
+    const result=await docmxRequest('/api/b2b/orders',{method:'POST',body:{service_id:order.provider_service_id,form_data:order.details?.formData||{},external_order_id:providerExternalId}});
+    const id=result.id??result.order_id;
+    if(id==null)throw new DocmxError('DocMX no devolvió el identificador de la orden; reintenta con el mismo folio.',0,true);
+    return await applyDocmxUpdate(order.id,result,{providerOrderId:String(id),providerExternalOrderId:providerExternalId});
+  }catch(err){
+    if(err instanceof DocmxError&&!err.retryable){return await applyDocmxUpdate(order.id,{status:'failed',error_message:err.message},{providerExternalOrderId:providerExternalId,providerError:err.message});}
+    await pool.query('UPDATE orders SET provider_external_order_id=COALESCE(provider_external_order_id,$1),provider_error=$2,provider_checked_at=NOW(),updated_at=NOW() WHERE id=$3',[providerExternalId,String(err.message||'No se pudo confirmar la conexión con DocMX.').slice(0,500),order.id]);
+    throw err;
+  }
 }
 
 async function route(req, res) {
@@ -136,6 +201,20 @@ async function route(req, res) {
     const staticTypes = { 'app.js':'text/javascript; charset=utf-8', 'styles.css':'text/css; charset=utf-8', 'logo.jpeg':'image/jpeg' };
     const mime = staticTypes[file];
     if (mime) { res.writeHead(200, { 'content-type': mime, 'cache-control': file === 'logo.jpeg' ? 'public, max-age=86400' : 'no-cache' }); return res.end(require('node:fs').readFileSync(path.join(__dirname, 'public', file))); }
+  }
+  if(req.method==='POST'&&p==='/api/webhooks/docmx'){
+    if(!process.env.DOCMX_WEBHOOK_SECRET)return send(res,503,{error:'DOCMX_WEBHOOK_SECRET no está configurado.'});
+    let raw;try{raw=await rawBody(req)}catch(err){return send(res,413,{error:err.message})}
+    const signature=String(req.headers['x-docmx-signature']||''),expected=`sha256=${crypto.createHmac('sha256',process.env.DOCMX_WEBHOOK_SECRET).update(raw).digest('hex')}`;
+    const sigBuf=Buffer.from(signature),expectedBuf=Buffer.from(expected);if(sigBuf.length!==expectedBuf.length||!crypto.timingSafeEqual(sigBuf,expectedBuf))return send(res,401,{error:'Firma del webhook no válida.'});
+    let event;try{event=JSON.parse(raw.toString('utf8'))}catch{return send(res,400,{error:'Cuerpo JSON inválido.'})}
+    const eventName=String(req.headers['x-docmx-event']||event.event||''),providerOrderId=String(event.order_id||event.id||''),providerExternalId=String(event.external_order_id||'');
+    if(!['order.completed','order.failed'].includes(eventName))return send(res,200,{ok:true,ignored:true});
+    const found=await pool.query('SELECT id FROM orders WHERE ($1<>\'\' AND provider_order_id=$1) OR ($2<>\'\' AND (provider_external_order_id=$2 OR external_order_id=$2)) ORDER BY id DESC LIMIT 1',[providerOrderId,providerExternalId]);
+    if(!found.rowCount)return send(res,404,{error:'Orden DocMX no encontrada.'});
+    if(eventName==='order.completed')event.status='completed';else if(eventName==='order.failed')event.status='failed';
+    const updated=await applyDocmxUpdate(found.rows[0].id,event,{providerOrderId:providerOrderId||null,providerExternalOrderId:providerExternalId||null});
+    return send(res,200,{ok:true,orderId:updated.id,status:updated.status});
   }
   if (req.method === 'POST' && p === '/api/auth/register') {
     const b = await body(req); const name = String(b.name || '').trim(); const email = String(b.email || '').trim().toLowerCase();
@@ -157,8 +236,21 @@ async function route(req, res) {
   if (req.method === 'GET' && p === '/api/auth/me') return user ? send(res, 200, { user }) : send(res, 401, { error: 'Inicia sesión.' });
   if (!user) return send(res, 401, { error: 'Inicia sesión para continuar.' });
 
+  if(user.role==='admin'&&req.method==='GET'&&p==='/api/admin/docmx/balance'){
+    try{return send(res,200,{balance:await docmxRequest('/api/b2b/balance')})}catch(err){return send(res,err.status===429?429:502,{error:err.message,retry_after:err.retryAfter||0},err.retryAfter?{'retry-after':String(err.retryAfter)}:{})}
+  }
+  if(user.role==='admin'&&req.method==='POST'&&p==='/api/admin/docmx/sync-catalog'){
+    let result;try{result=await docmxRequest('/api/b2b/services')}catch(err){return send(res,err.status===429?429:502,{error:err.message,retry_after:err.retryAfter||0},err.retryAfter?{'retry-after':String(err.retryAfter)}:{})}
+    const list=Array.isArray(result)?result:[result.services,result.catalog,result.items,result.data?.services,result.data?.items].find(Array.isArray);
+    if(!list||!list.length)return send(res,502,{error:'DocMX respondió sin una lista de servicios reconocible o vacía.'});
+    const conn=await pool.connect();let synced=0,skipped=0;
+    try{await conn.query('BEGIN');for(const item of list){const providerId=String(item.service_id??item.id??'').trim(),name=String(item.name??item.title??'').trim(),category=String(item.category??item.group??'Otros').trim().slice(0,80),description=String(item.description??item.description_text??'Servicio disponible en el catálogo DocMX.').trim().slice(0,500),price=Number(item.price??item.price_mxn),currency=String(item.currency??'MXN').toUpperCase(),eta=String(item.estimated_time??item.eta??'Por confirmar').trim().slice(0,80),fields=normalizeProviderFields(item.fields??item.form_fields??item.parameters);
+      if(!validText(providerId,140)||!validText(name,140)||currency!=='MXN'||!Number.isFinite(price)||price<0||price>100000){skipped++;continue;}
+      await conn.query(`INSERT INTO services(name,category,description,price,eta,provider_service_id,form_fields,active) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,TRUE) ON CONFLICT (provider_service_id) WHERE provider_service_id IS NOT NULL DO UPDATE SET name=EXCLUDED.name,category=EXCLUDED.category,description=EXCLUDED.description,price=EXCLUDED.price,eta=EXCLUDED.eta,form_fields=EXCLUDED.form_fields,active=TRUE`,[name,category||'Otros',description||'Servicio disponible en el catálogo DocMX.',price,eta||'Por confirmar',providerId,JSON.stringify(fields)]);synced++;
+    }const providerIds=list.map(item=>String(item.service_id??item.id??'').trim()).filter(Boolean);if(providerIds.length)await conn.query('UPDATE services SET active=FALSE WHERE provider_service_id IS NOT NULL AND NOT (provider_service_id=ANY($1::text[]))',[providerIds]);await conn.query('COMMIT');return send(res,200,{ok:true,synced,skipped,total:list.length});}catch(err){await conn.query('ROLLBACK');throw err;}finally{conn.release();}
+  }
   if (req.method === 'GET' && p === '/api/services') {
-    const r = await pool.query('SELECT id,name,category,description,price,eta,provider_service_id FROM services WHERE active=TRUE ORDER BY category,name');
+    const r = await pool.query('SELECT id,name,category,description,price,eta,provider_service_id,form_fields FROM services WHERE active=TRUE ORDER BY category,name');
     return send(res, 200, { services: r.rows.map(x => ({ ...x, price: Number(x.price) })) });
   }
   if (req.method === 'GET' && p === '/api/orders') {
@@ -166,29 +258,57 @@ async function route(req, res) {
     const r = admin
       ? await pool.query('SELECT o.*,u.name AS customer_name FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC LIMIT 200')
       : await pool.query('SELECT * FROM orders WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100', [user.id]);
-    return send(res, 200, { orders: r.rows.map(x => ({ id:x.id,userId:x.user_id,customerName:x.customer_name,serviceId:x.service_id,serviceName:x.service_name,details:x.details,status:x.status,credits:Number(x.credits),adminNote:x.admin_note,createdAt:x.created_at,updatedAt:x.updated_at })) });
+    return send(res, 200, { orders: r.rows.map(publicOrder) });
+  }
+  if(req.method==='GET'&&/^\/api\/orders\/\d+$/.test(p)){
+    const id=p.split('/').pop(),manage=requireRole(user,['admin','operator']),found=await pool.query('SELECT o.*,s.provider_service_id FROM orders o JOIN services s ON s.id=o.service_id WHERE o.id=$1',[id]);
+    if(!found.rowCount||(!manage&&String(found.rows[0].user_id)!==String(user.id)))return send(res,404,{error:'Solicitud no encontrada.'});
+    let order=found.rows[0];if(!order.provider_service_id||['completed','failed','cancelled'].includes(order.status))return send(res,200,{order:publicOrder(order)});
+    const lastCheck=order.provider_checked_at?new Date(order.provider_checked_at).getTime():0,remaining=Math.ceil((lastCheck+30000-Date.now())/1000);
+    if(remaining>0)return send(res,429,{error:'Espera antes de consultar de nuevo esta orden.',retry_after:remaining,order:publicOrder(order)},{'retry-after':String(remaining)});
+    try{
+      if(!order.provider_order_id){await createDocmxOrderForLocal(order.id);}
+      else{const result=await docmxRequest(`/api/b2b/orders/${encodeURIComponent(order.provider_order_id)}`),data=result.order&&typeof result.order==='object'?result.order:result;if(data.status)await applyDocmxUpdate(order.id,data,{providerOrderId:String(data.id||data.order_id||order.provider_order_id),providerExternalOrderId:order.provider_external_order_id});else await pool.query('UPDATE orders SET provider_checked_at=NOW(),updated_at=NOW() WHERE id=$1',[order.id]);}
+      order=(await pool.query('SELECT o.*,s.provider_service_id FROM orders o JOIN services s ON s.id=o.service_id WHERE o.id=$1',[id])).rows[0];
+      return send(res,200,{order:publicOrder(order)});
+    }catch(err){await pool.query('UPDATE orders SET provider_checked_at=NOW(),updated_at=NOW() WHERE id=$1',[order.id]);return send(res,err.status===429?429:502,{error:err.message,retryable:Boolean(err.retryable),retry_after:err.retryAfter||0,order:publicOrder(order)},err.retryAfter?{'retry-after':String(err.retryAfter)}:{});}
+  }
+  if(req.method==='DELETE'&&/^\/api\/orders\/\d+$/.test(p)){
+    const id=p.split('/').pop(),manage=requireRole(user,['admin','operator']),conn=await pool.connect();let order;
+    try{const found=await conn.query('SELECT o.*,s.provider_service_id FROM orders o JOIN services s ON s.id=o.service_id WHERE o.id=$1',[id]);if(!found.rowCount||(!manage&&String(found.rows[0].user_id)!==String(user.id)))return send(res,404,{error:'Solicitud no encontrada.'});order=found.rows[0];}finally{conn.release();}
+    if(order.status!=='pending')return send(res,409,{error:'Solo se pueden cancelar solicitudes pendientes.'});
+    if(order.provider_service_id){
+      if(!order.provider_order_id)return send(res,409,{error:'La orden todavía se está confirmando con DocMX. Reintenta consultar antes de cancelar.'});
+      try{await docmxRequest(`/api/b2b/orders/${encodeURIComponent(order.provider_order_id)}`,{method:'DELETE'});}catch(err){return send(res,err.status===409?409:err.status===429?429:502,{error:err.message,retryable:Boolean(err.retryable),retry_after:err.retryAfter||0});}
+      const updated=await applyDocmxUpdate(order.id,{status:'cancelled'},{providerOrderId:order.provider_order_id,providerExternalOrderId:order.provider_external_order_id});
+      return send(res,200,{ok:true,order:updated});
+    }
+    const tx=await pool.connect();try{await tx.query('BEGIN');const locked=await tx.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE',[id]);if(!locked.rowCount){await tx.query('ROLLBACK');return send(res,404,{error:'Solicitud no encontrada.'});}if(locked.rows[0].status!=='pending'){await tx.query('ROLLBACK');return send(res,409,{error:'Solo se pueden cancelar solicitudes pendientes.'});}const o=locked.rows[0];await refundLocalOrder(tx,o,`Reembolso de solicitud #${o.id}`);const updated=await tx.query("UPDATE orders SET status='cancelled',updated_at=NOW() WHERE id=$1 RETURNING *",[id]);await tx.query('COMMIT');return send(res,200,{ok:true,order:publicOrder(updated.rows[0])});}catch(err){await tx.query('ROLLBACK');throw err;}finally{tx.release();}
   }
   if (req.method === 'POST' && p === '/api/orders') {
-    const b = await body(req); const externalOrderId=String(b.external_order_id||'');
-    if(!/^[a-zA-Z0-9_-]{1,128}$/.test(externalOrderId)) return send(res,400,{error:'Falta un externalOrderId único (1–128 letras, números, guion o guion bajo).'});
-    const conn = await pool.connect();
-    try {
+    const b=await body(req),externalOrderId=String(b.external_order_id||'');
+    if(!/^[a-zA-Z0-9_-]{1,128}$/.test(externalOrderId))return send(res,400,{error:'Falta un external_order_id único (1–128 letras, números, guion o guion bajo).'});
+    const conn=await pool.connect();let localOrderId,duplicate=false;
+    try{
       await conn.query('BEGIN');
-      const account = await conn.query('SELECT balance FROM users WHERE id=$1 FOR UPDATE', [user.id]);
-      const duplicate = await conn.query('SELECT id FROM orders WHERE user_id=$1 AND external_order_id=$2', [user.id,externalOrderId]);
-      if(duplicate.rowCount){await conn.query('COMMIT');return send(res,200,{ok:true,orderId:duplicate.rows[0].id,duplicate:true});}
-      const service = await conn.query('SELECT * FROM services WHERE id=$1 AND active=TRUE FOR SHARE', [b.serviceId]);
-      if (!service.rowCount) { await conn.query('ROLLBACK'); return send(res, 404, { error: 'Servicio no disponible.' }); }
-      const details = b.details && typeof b.details === 'object' && !Array.isArray(b.details) ? b.details : {};
-      const detailsError = validateOrderDetails(service.rows[0], details);
-      if (detailsError) { await conn.query('ROLLBACK'); return send(res,400,{error:detailsError}); }
-      const price = Number(service.rows[0].price);
-      if (Number(account.rows[0].balance) < price) { await conn.query('ROLLBACK'); return send(res, 402, { error: 'Créditos insuficientes.' }); }
-      const order = await conn.query("INSERT INTO orders(user_id,service_id,service_name,external_order_id,details,credits) VALUES($1,$2,$3,$4,$5,$6) RETURNING id", [user.id,service.rows[0].id,service.rows[0].name,externalOrderId,JSON.stringify(details),price]);
-      await conn.query('UPDATE users SET balance=balance-$1 WHERE id=$2',[price,user.id]);
-      await conn.query("INSERT INTO credit_ledger(user_id,order_id,amount,kind,note,actor_id) VALUES($1,$2,$3,'debit',$4,$1)",[user.id,order.rows[0].id,-price,`Solicitud: ${service.rows[0].name}`]);
-      await conn.query('COMMIT'); return send(res,201,{ok:true,orderId:order.rows[0].id,external_order_id:externalOrderId});
-    } catch(e) { await conn.query('ROLLBACK'); throw e; } finally { conn.release(); }
+      const account=await conn.query('SELECT balance FROM users WHERE id=$1 FOR UPDATE',[user.id]);
+      const prior=await conn.query('SELECT id FROM orders WHERE user_id=$1 AND external_order_id=$2',[user.id,externalOrderId]);
+      if(prior.rowCount){localOrderId=prior.rows[0].id;duplicate=true;await conn.query('COMMIT');}
+      else{
+        const service=await conn.query('SELECT * FROM services WHERE id=$1 AND active=TRUE FOR SHARE',[b.serviceId]);
+        if(!service.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Servicio no disponible.'});}
+        const details=b.details&&typeof b.details==='object'&&!Array.isArray(b.details)?b.details:{};
+        const detailsError=validateOrderDetails(service.rows[0],details);if(detailsError){await conn.query('ROLLBACK');return send(res,400,{error:detailsError});}
+        const price=Number(service.rows[0].price);if(Number(account.rows[0].balance)<price){await conn.query('ROLLBACK');return send(res,402,{error:'Créditos insuficientes.'});}
+        const providerExternalId=service.rows[0].provider_service_id?providerFolio(user.id,externalOrderId):null;
+        const order=await conn.query("INSERT INTO orders(user_id,service_id,service_name,external_order_id,provider_external_order_id,details,credits) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",[user.id,service.rows[0].id,service.rows[0].name,externalOrderId,providerExternalId,JSON.stringify(details),price]);
+        localOrderId=order.rows[0].id;await conn.query('UPDATE users SET balance=balance-$1 WHERE id=$2',[price,user.id]);
+        await conn.query("INSERT INTO credit_ledger(user_id,order_id,amount,kind,note,actor_id) VALUES($1,$2,$3,'debit',$4,$1)",[user.id,localOrderId,-price,`Solicitud: ${service.rows[0].name}`]);
+        await conn.query('COMMIT');
+      }
+    }catch(err){await conn.query('ROLLBACK');throw err;}finally{conn.release();}
+    try{const order=await createDocmxOrderForLocal(localOrderId);if(order?.status==='failed')return send(res,502,{error:order.provider_error||'DocMX rechazó la orden; los créditos locales fueron devueltos.',retryable:false,orderId:localOrderId});return send(res,duplicate?200:201,{ok:true,orderId:localOrderId,external_order_id:externalOrderId,providerOrderId:order?.provider_order_id||null,status:order?.status||'pending',duplicate});}
+    catch(err){return send(res,err.status===429?429:503,{error:err.message,retryable:true,retry_after:err.retryAfter||0,orderId:localOrderId,external_order_id:externalOrderId},err.retryAfter?{'retry-after':String(err.retryAfter)}:{});}
   }
   if (req.method === 'POST' && p === '/api/orders/batch') {
     const b=await body(req);
@@ -196,29 +316,32 @@ async function route(req, res) {
     const items=b.orders;
     if(items.some(x=>!x||!/^\d+$/.test(String(x.serviceId))||! /^[a-zA-Z0-9_-]{1,128}$/.test(String(x.external_order_id||'')))||new Set(items.map(x=>x.external_order_id)).size!==items.length)return send(res,400,{error:'Cada registro necesita servicio y folio único válido.'});
     if(new Set(items.map(x=>String(x.serviceId))).size!==1)return send(res,400,{error:'Todos los registros del lote deben ser del mismo servicio.'});
-    const conn=await pool.connect();
+    const conn=await pool.connect();let orderIds=[],isDuplicate=false,serviceRow;
     try{
       await conn.query('BEGIN');
       const account=await conn.query('SELECT balance FROM users WHERE id=$1 FOR UPDATE',[user.id]);
       const ids=items.map(x=>x.external_order_id);
-      const duplicate=await conn.query('SELECT id,external_order_id FROM orders WHERE user_id=$1 AND external_order_id=ANY($2::text[])',[user.id,ids]);
-      if(duplicate.rowCount===items.length){const byId=new Map(duplicate.rows.map(x=>[x.external_order_id,x.id]));await conn.query('COMMIT');return send(res,200,{ok:true,duplicate:true,orderIds:ids.map(x=>byId.get(x))});}
-      if(duplicate.rowCount){await conn.query('ROLLBACK');return send(res,409,{error:'El lote quedó parcialmente registrado; revisa tus solicitudes antes de reintentarlo.'});}
-      const service=await conn.query('SELECT * FROM services WHERE id=$1 AND active=TRUE FOR SHARE',[items[0].serviceId]);
-      if(!service.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Servicio no disponible.'});}
-      const details=items.map(x=>x.details&&typeof x.details==='object'&&!Array.isArray(x.details)?x.details:{});
-      for(const d of details){const err=validateOrderDetails(service.rows[0],d);if(err){await conn.query('ROLLBACK');return send(res,400,{error:err});}}
-      const price=Number(service.rows[0].price),total=price*items.length;
-      if(Number(account.rows[0].balance)<total){await conn.query('ROLLBACK');return send(res,402,{error:'Saldo insuficiente para todo el lote.',balance:Number(account.rows[0].balance),required:total});}
-      const orderIds=[];
-      for(let i=0;i<items.length;i++){
-        const order=await conn.query("INSERT INTO orders(user_id,service_id,service_name,external_order_id,details,credits) VALUES($1,$2,$3,$4,$5,$6) RETURNING id",[user.id,service.rows[0].id,service.rows[0].name,items[i].external_order_id,JSON.stringify(details[i]),price]);
-        orderIds.push(order.rows[0].id);
-        await conn.query("INSERT INTO credit_ledger(user_id,order_id,amount,kind,note,actor_id) VALUES($1,$2,$3,'debit',$4,$1)",[user.id,order.rows[0].id,-price,`Solicitud: ${service.rows[0].name}`]);
+      const existing=await conn.query('SELECT id,external_order_id FROM orders WHERE user_id=$1 AND external_order_id=ANY($2::text[])',[user.id,ids]);
+      if(existing.rowCount===items.length){const byFolio=new Map(existing.rows.map(x=>[x.external_order_id,x.id]));orderIds=ids.map(x=>byFolio.get(x));isDuplicate=true;await conn.query('COMMIT');}
+      else if(existing.rowCount){await conn.query('ROLLBACK');return send(res,409,{error:'El lote quedó parcialmente registrado; revisa tus solicitudes antes de reintentarlo.'});}
+      else{
+        const service=await conn.query('SELECT * FROM services WHERE id=$1 AND active=TRUE FOR SHARE',[items[0].serviceId]);
+        if(!service.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Servicio no disponible.'});}serviceRow=service.rows[0];
+        const details=items.map(x=>x.details&&typeof x.details==='object'&&!Array.isArray(x.details)?x.details:{});
+        for(const d of details){const err=validateOrderDetails(serviceRow,d);if(err){await conn.query('ROLLBACK');return send(res,400,{error:err});}}
+        const price=Number(serviceRow.price),total=price*items.length;
+        if(Number(account.rows[0].balance)<total){await conn.query('ROLLBACK');return send(res,402,{error:'Saldo insuficiente para todo el lote.',balance:Number(account.rows[0].balance),required:total});}
+        for(let i=0;i<items.length;i++){
+          const externalProviderId=serviceRow.provider_service_id?providerFolio(user.id,items[i].external_order_id):null;
+          const order=await conn.query("INSERT INTO orders(user_id,service_id,service_name,external_order_id,provider_external_order_id,details,credits) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",[user.id,serviceRow.id,serviceRow.name,items[i].external_order_id,externalProviderId,JSON.stringify(details[i]),price]);
+          orderIds.push(order.rows[0].id);await conn.query("INSERT INTO credit_ledger(user_id,order_id,amount,kind,note,actor_id) VALUES($1,$2,$3,'debit',$4,$1)",[user.id,order.rows[0].id,-price,`Solicitud: ${serviceRow.name}`]);
+        }
+        await conn.query('UPDATE users SET balance=balance-$1 WHERE id=$2',[total,user.id]);await conn.query('COMMIT');
       }
-      await conn.query('UPDATE users SET balance=balance-$1 WHERE id=$2',[total,user.id]);
-      await conn.query('COMMIT');return send(res,201,{ok:true,orderIds,total});
     }catch(e){await conn.query('ROLLBACK');throw e;}finally{conn.release();}
+    const orders=[],retryErrors=[];for(const id of orderIds){try{orders.push(await createDocmxOrderForLocal(id));}catch(err){retryErrors.push({orderId:id,error:err.message,retryAfter:err.retryAfter||0,status:err.status||0});}}
+    if(retryErrors.length){const retryAfter=Math.max(0,...retryErrors.map(x=>x.retryAfter));return send(res,retryErrors.some(x=>x.status===429)?429:503,{error:'El lote quedó guardado. Reintenta con los mismos folios para confirmar las órdenes pendientes.',retryable:true,retry_after:retryAfter,orderIds,retryErrors},retryAfter?{'retry-after':String(retryAfter)}:{});}
+    return send(res,isDuplicate?200:201,{ok:true,duplicate:isDuplicate,orderIds,orders:orders.map(o=>({id:o?.id,status:o?.status||'pending',providerOrderId:o?.provider_order_id||null,providerError:o?.provider_error||''}))});
   }
   if (req.method === 'GET' && p === '/api/ledger') {
     const targetId = requireRole(user,['admin']) && url.searchParams.get('userId') ? url.searchParams.get('userId') : user.id;
@@ -266,8 +389,10 @@ async function route(req, res) {
   }
   if (requireRole(user,['admin','operator']) && req.method === 'PATCH' && /^\/api\/admin\/orders\/\d+$/.test(p)) {
     const id=p.split('/').pop(),b=await body(req); if(!STATUSES.includes(b.status)) return send(res,400,{error:'Estado inválido.'});
-    const conn=await pool.connect(); try { await conn.query('BEGIN'); const q=await conn.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE',[id]); if(!q.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Solicitud no encontrada.'});} const o=q.rows[0];
-      if(['failed','cancelled'].includes(b.status)&&!['failed','cancelled'].includes(o.status)){await conn.query('UPDATE users SET balance=balance+$1 WHERE id=$2',[o.credits,o.user_id]);await conn.query("INSERT INTO credit_ledger(user_id,order_id,amount,kind,note,actor_id) VALUES($1,$2,$3,'refund',$4,$5)",[o.user_id,o.id,o.credits,`Reembolso de solicitud #${o.id}`,user.id]);}
+    const conn=await pool.connect(); try { await conn.query('BEGIN'); const q=await conn.query('SELECT o.*,s.provider_service_id FROM orders o JOIN services s ON s.id=o.service_id WHERE o.id=$1 FOR UPDATE OF o',[id]); if(!q.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Solicitud no encontrada.'});} const o=q.rows[0];
+      if(o.provider_service_id){await conn.query('ROLLBACK');return send(res,409,{error:'El estado de una orden DocMX se actualiza con el webhook o consultando la orden.'});}
+      if(['failed','cancelled','completed'].includes(o.status)&&o.status!==b.status){await conn.query('ROLLBACK');return send(res,409,{error:'Una solicitud terminada no puede cambiar de estado.'});}
+      if(['failed','cancelled'].includes(b.status)&&!['failed','cancelled'].includes(o.status))await refundLocalOrder(conn,o,`Reembolso de solicitud #${o.id}`,user.id);
       const updated=await conn.query('UPDATE orders SET status=$1,admin_note=$2,updated_at=NOW() WHERE id=$3 RETURNING id,status,admin_note',[b.status,String(b.adminNote||'').slice(0,500),id]); await conn.query('COMMIT'); return send(res,200,{order:updated.rows[0]});
     } catch(e){await conn.query('ROLLBACK');throw e;}finally{conn.release();}
   }

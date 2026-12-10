@@ -1,37 +1,36 @@
-# Trámites Angelito · portal para Render
+# Trámites Angelito · Portal para Render
 
-Portal web de solicitudes con registro, inicio de sesión, roles (`user`, `operator`, `admin`), saldo de créditos, catálogo configurable y seguimiento de solicitudes. Usa Node.js y PostgreSQL; no guarda datos en el disco efímero del servicio.
+Portal web de solicitudes con registro, roles (`user`, `operator`, `admin`), créditos, catálogo DocMX, seguimiento de órdenes y descargas. Usa Node.js y PostgreSQL.
 
-## Despliegue
+## Despliegue en Render
 
-1. Sube este proyecto a un repositorio privado de GitHub.
-2. En Render, crea un **Blueprint** desde ese repositorio y revisa el `render.yaml`.
-3. Antes del primer despliegue, completa `ADMIN_EMAIL` y `ADMIN_PASSWORD` como valores secretos en Render. Usa una contraseña única y larga. Render genera `SESSION_SECRET` y conecta `DATABASE_URL` a PostgreSQL.
-4. Render instala dependencias con `npm install`, inicia con `npm start` y verifica `/api/health`.
-5. Al abrir la app, inicia sesión con el correo y contraseña iniciales. Después puedes crear usuarios desde el registro normal; las cuentas nuevas empiezan con cero créditos.
+1. Crea o sincroniza el Blueprint desde este repositorio y verifica que `DATABASE_URL` apunte a la base PostgreSQL del servicio.
+2. Define `ADMIN_EMAIL`, `ADMIN_PASSWORD` (mínimo 14 caracteres) y `SESSION_SECRET` (Render lo genera con el Blueprint).
+3. En el servicio web, configura `DOCMX_API_BASE`, `DOCMX_API_KEY` y `DOCMX_WEBHOOK_SECRET` como variables de entorno privadas. La API key y el secreto no se guardan en Git ni se envían al navegador.
+4. Despliega y entra con la cuenta inicial. En **Administración → Catálogo**, usa **Consultar saldo DocMX** y **Sincronizar catálogo DocMX**.
+5. En la configuración de webhook de DocMX, registra `https://TU-DOMINIO/api/webhooks/docmx` y el mismo secreto que está en `DOCMX_WEBHOOK_SECRET`.
 
-Render cobra por los recursos de pago especificados en `render.yaml`. Revisa los planes y costos vigentes antes de confirmar la creación del Blueprint. Si quieres probar primero, cambia los planes desde Render a opciones gratuitas cuando estén disponibles; la base gratuita puede tener límites de tiempo y almacenamiento.
+`render.yaml` declara la API key y el secreto como variables `sync: false`. En un Blueprint ya existente, completa sus valores en **Render → servicio web → Environment** y vuelve a desplegar. Nunca pegues credenciales en el repositorio, el frontend o capturas públicas.
 
-## Operación
+## Integración DocMX
 
-- El administrador agrega y desactiva servicios, asigna roles, pausa cuentas y ajusta créditos con un motivo registrado.
-- En **Administración → Catálogo**, puede importar hasta 100 servicios desde CSV o JSON con vista previa. Admite `name,category,description,price,eta` o el formato `service_id,name,price,currency,estimated_time` (MXN); para este último se asignan categoría y descripción predeterminadas y se conserva el ID externo. Cuando el formato B2B omite `estimated_time`, el catálogo muestra `Por confirmar`; el ID externo se conserva para identificar duplicados.
-- Los operadores pueden revisar solicitudes y actualizar su estado, pero no gestionar usuarios ni el catálogo.
-- El administrador puede usar **Verificar firma** para comparar manualmente `X-DocMX-Signature` con un cuerpo crudo. El cálculo HMAC se hace en el navegador y no se envía al servidor.
-- Las actas de nacimiento piden CURP; las constancias fiscales piden RFC e IdCIF. La pantalla permite enviar hasta 10 registros en lote como solicitudes separadas, con consentimiento y cobro atómico del total.
-- Al crear una solicitud, el saldo se valida y descuenta en la misma transacción que registra el pedido.
-- Cada envío de solicitud usa un `external_order_id` idempotente por usuario; reintentar con el mismo folio devuelve la orden existente sin cobrar otra vez.
-- Las rutas API exponen `RateLimit-Limit`, `RateLimit-Remaining` y `RateLimit-Reset`, con un límite de 600 solicitudes por ventana de 15 minutos por IP.
-- Si un operador marca la solicitud como `Fallida` o `Cancelada`, el saldo se devuelve una sola vez y queda en el historial. `Completada` y `En proceso` no hacen ajustes al saldo.
-- El registro está abierto y siempre crea cuentas `user`; el rol de administrador solo se asigna desde la configuración inicial o por un administrador existente.
-- La asignación de créditos es manual. No se incluye pasarela de pago, integración con proveedores externos ni carga de documentos.
-- `DOCMX_API_BASE` queda registrada como variable de entorno del Blueprint. La aplicación todavía no la consume ni realiza llamadas a ese proveedor.
-- El verificador manual no es un receptor de webhooks. Si agregas un receptor, valida la firma del cuerpo crudo en el backend antes de aceptar o procesar cada evento.
+- El servidor llama `GET /api/b2b/services` y `GET /api/b2b/balance` con `X-API-Key`. La sincronización actualiza nombre, categoría, precio MXN, tiempo, ID del proveedor y campos del formulario. Los servicios de DocMX que ya no aparecen se desactivan en el portal.
+- Cada servicio sincronizado presenta los campos definidos por DocMX. El formulario exige autorización del titular antes de enviar datos.
+- Al solicitar un servicio, el portal valida créditos y registra el folio en PostgreSQL antes de llamar `POST /api/b2b/orders`. Envía un `external_order_id` estable al proveedor; un reintento conserva ese folio para que DocMX devuelva la orden existente en lugar de cobrar de nuevo.
+- Si hay un corte de red, el portal conserva la solicitud local y permite reintentar con el mismo folio. Una respuesta definitiva de error devuelve los créditos locales. DocMX descuenta su saldo de proveedor al aceptar la orden y reembolsa sus fallos/cancelaciones.
+- Las órdenes pendientes o en proceso se pueden consultar desde **Mis solicitudes**. El servidor respeta el intervalo mínimo de 30 segundos por orden para `GET /api/b2b/orders/:id`.
+- Solo se cancelan órdenes pendientes. Para una orden DocMX, la cancelación se confirma primero con `DELETE /api/b2b/orders/:id`; cuando DocMX la acepta, se reembolsan los créditos del portal una sola vez.
+- Los documentos se muestran al completar la orden mediante `document_url` y `documents`. Las ligas firmadas pueden caducar (aprox. 24 horas); descárgalas pronto.
+- El webhook acepta `order.completed` y `order.failed`. Comprueba `X-DocMX-Signature` como `sha256=` + HMAC-SHA256 hexadecimal del cuerpo crudo, con comparación de tiempo constante. Los reembolsos de fallos son idempotentes.
+- La pantalla **Verificar firma** calcula el HMAC en el navegador. No sustituye la verificación del webhook en el servidor.
+- Los errores transitorios y los `429` conservan el folio; se informa `retry_after` para esperar antes de reintentar. La aplicación del portal también envía `RateLimit-Limit`, `RateLimit-Remaining` y `RateLimit-Reset` en sus respuestas API.
+
+## Portal y créditos
+
+- El administrador administra usuarios, roles, catálogo y créditos. Los operadores pueden revisar solicitudes del portal.
+- El registro crea cuentas `user` con saldo inicial cero. No hay pasarela de pago; los créditos se asignan manualmente.
+- Los formularios muestran un aviso de autorización antes de almacenar y enviar datos. Configura una política de privacidad y limita el acceso a las cuentas operativas.
 
 ## Desarrollo local
 
-Requiere Node.js 20 o superior y PostgreSQL. Copia `.env.example` a `.env`, crea la base, instala dependencias con `npm install` y ejecuta `npm start`. El servidor crea las tablas al iniciar.
-
-## Seguridad y alcance
-
-Este portal es una base para gestionar servicios administrativos legítimos propios. No está conectado al proveedor/API del HTML de referencia. No publiques credenciales en el frontend ni incluyas datos personales sensibles que no sean necesarios. Para producción, revisa la política de privacidad, limita los campos que se solicitan, añade controles de abuso y configura respaldos de PostgreSQL.
+Requiere Node.js 20 o superior y PostgreSQL. Copia `.env.example` a `.env`, configura una base local, instala dependencias con `npm install` y ejecuta `npm start`. El servidor crea o actualiza las tablas al iniciar.
