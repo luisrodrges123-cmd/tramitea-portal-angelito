@@ -25,9 +25,10 @@ async function init() {
     CREATE TABLE IF NOT EXISTS services (
       id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'General',
       description TEXT NOT NULL DEFAULT '', price NUMERIC(12,2) NOT NULL CHECK (price >= 0),
-      eta TEXT NOT NULL DEFAULT '1–3 días hábiles', active BOOLEAN NOT NULL DEFAULT TRUE,
+      eta TEXT NOT NULL DEFAULT '1–3 días hábiles', provider_service_id TEXT, active BOOLEAN NOT NULL DEFAULT TRUE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS provider_service_id TEXT;
     CREATE TABLE IF NOT EXISTS orders (
       id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), service_id BIGINT NOT NULL REFERENCES services(id),
       service_name TEXT NOT NULL, external_order_id TEXT, details JSONB NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending'
@@ -193,15 +194,16 @@ async function route(req, res) {
     const services=[];
     for(let i=0;i<b.services.length;i++){
       const s=b.services[i];if(!s||typeof s!=='object'||Array.isArray(s))return send(res,400,{error:`Fila ${i+1}: se esperaba un objeto de servicio.`});
-      const name=String(s.name||'').trim(),categoryKey=String(s.category||'').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,''),category=IMPORT_CATEGORIES.get(categoryKey),description=String(s.description||'').trim(),eta=String(s.eta||'').trim(),price=Number(s.price);
+      const providerServiceId=s.service_id==null?'':String(s.service_id).trim(),name=String(s.name||'').trim(),isProviderFormat=Object.hasOwn(s,'service_id')||Object.hasOwn(s,'estimated_time'),categoryKey=String(s.category||(isProviderFormat?'Apoyo administrativo':'')).trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,''),category=IMPORT_CATEGORIES.get(categoryKey),description=String(s.description||(isProviderFormat?'Servicio de orientación o apoyo administrativo.':'' )).trim(),eta=String(s.eta||s.estimated_time||'').trim(),price=Number(s.price),currency=String(s.currency||'MXN').trim().toUpperCase();
       if(!validText(name,140))return send(res,400,{error:`Fila ${i+1}: nombre inválido.`});
+      if(isProviderFormat&&(!validText(providerServiceId,140)||currency!=='MXN'))return send(res,400,{error:`Fila ${i+1}: service_id es obligatorio y currency debe ser MXN.`});
       if(!category)return send(res,400,{error:`Fila ${i+1}: categoría no permitida.`});
       if(!validText(description,500)||!validText(eta,80)||!Number.isFinite(price)||price<0||price>100000)return send(res,400,{error:`Fila ${i+1}: descripción, tiempo o precio inválido.`});
       if(FORBIDDEN_IMPORT_TERMS.test(`${name} ${category} ${description}`))return send(res,400,{error:`Fila ${i+1}: solo se aceptan servicios de orientación y apoyo administrativo; se excluyen emisión de documentos, acceso a cuentas y consultas de registros sensibles.`});
-      services.push({name,category,description,eta,price});
+      services.push({providerServiceId:providerServiceId||null,name,category,description,eta,price});
     }
     const conn=await pool.connect();let imported=0,skipped=0;
-    try{await conn.query('BEGIN');for(const s of services){const duplicate=await conn.query('SELECT id FROM services WHERE LOWER(name)=LOWER($1) AND LOWER(category)=LOWER($2) LIMIT 1',[s.name,s.category]);if(duplicate.rowCount){skipped++;continue}await conn.query('INSERT INTO services(name,category,description,price,eta) VALUES($1,$2,$3,$4,$5)',[s.name,s.category,s.description,s.price,s.eta]);imported++;}await conn.query('COMMIT');return send(res,201,{ok:true,imported,skipped});}catch(e){await conn.query('ROLLBACK');throw e;}finally{conn.release();}
+    try{await conn.query('BEGIN');for(const s of services){const duplicate=await conn.query('SELECT id FROM services WHERE (provider_service_id IS NOT NULL AND provider_service_id=$1) OR (LOWER(name)=LOWER($2) AND LOWER(category)=LOWER($3)) LIMIT 1',[s.providerServiceId,s.name,s.category]);if(duplicate.rowCount){skipped++;continue}await conn.query('INSERT INTO services(name,category,description,price,eta,provider_service_id) VALUES($1,$2,$3,$4,$5,$6)',[s.name,s.category,s.description,s.price,s.eta,s.providerServiceId]);imported++;}await conn.query('COMMIT');return send(res,201,{ok:true,imported,skipped});}catch(e){await conn.query('ROLLBACK');throw e;}finally{conn.release();}
   }
   if (user.role === 'admin' && req.method === 'POST' && p === '/api/admin/services') {
     const b=await body(req); if(!validText(b.name,140)||!validText(b.category,80)||!Number.isFinite(Number(b.price))||Number(b.price)<0) return send(res,400,{error:'Completa nombre, categoría y precio válido.'});

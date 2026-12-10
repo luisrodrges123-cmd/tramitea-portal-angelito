@@ -15,7 +15,7 @@ Render cobra por los recursos de pago especificados en `render.yaml`. Revisa los
 ## Operación
 
 - El administrador agrega y desactiva servicios, asigna roles, pausa cuentas y ajusta créditos con un motivo registrado.
-- En **Administración → Catálogo**, puede importar hasta 100 servicios desde CSV o JSON con vista previa. El archivo debe usar `name,category,description,price,eta` y categorías de orientación/asesoría/atención administrativa; el importador rechaza registros de documentos oficiales, acceso a cuentas o consultas sensibles.
+- En **Administración → Catálogo**, puede importar hasta 100 servicios desde CSV o JSON con vista previa. Admite `name,category,description,price,eta` o el formato `service_id,name,price,currency,estimated_time` (MXN); para este último se asignan categoría y descripción predeterminadas y se conserva el ID externo. El importador rechaza servicios de documentos oficiales, acceso a cuentas o consultas sensibles.
 - Los operadores pueden revisar solicitudes y actualizar su estado, pero no gestionar usuarios ni el catálogo.
 - El administrador puede usar **Verificar firma** para comparar manualmente `X-DocMX-Signature` con un cuerpo crudo. El cálculo HMAC se hace en el navegador y no se envía al servidor.
 - Al crear una solicitud, el saldo se valida y descuenta en la misma transacción que registra el pedido.
