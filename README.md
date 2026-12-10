@@ -23,6 +23,7 @@ Render cobra por los recursos de pago especificados en `render.yaml`. Revisa los
 - Si un operador marca la solicitud como `Fallida` o `Cancelada`, el saldo se devuelve una sola vez y queda en el historial. `Completada` y `En proceso` no hacen ajustes al saldo.
 - El registro está abierto y siempre crea cuentas `user`; el rol de administrador solo se asigna desde la configuración inicial o por un administrador existente.
 - La asignación de créditos es manual. No se incluye pasarela de pago, integración con proveedores externos ni carga de documentos.
+- `DOCMX_API_BASE` queda registrada como variable de entorno del Blueprint. La aplicación todavía no la consume ni realiza llamadas a ese proveedor.
 - El verificador manual no es un receptor de webhooks. Si agregas un receptor, valida la firma del cuerpo crudo en el backend antes de aceptar o procesar cada evento.
 
 ## Desarrollo local

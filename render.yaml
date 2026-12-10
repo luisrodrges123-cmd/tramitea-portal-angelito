@@ -16,6 +16,8 @@ services:
           property: connectionString
       - key: SESSION_SECRET
         generateValue: true
+      - key: DOCMX_API_BASE
+        value: https://stainable-kathi-polyconic.ngrok-free.dev
       - key: ADMIN_EMAIL
         sync: false
       - key: ADMIN_PASSWORD
