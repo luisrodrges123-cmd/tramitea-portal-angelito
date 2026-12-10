@@ -1,0 +1,30 @@
+# Trámitea · portal para Render
+
+Portal web de solicitudes con registro, inicio de sesión, roles (`user`, `operator`, `admin`), saldo de créditos, catálogo configurable y seguimiento de solicitudes. Usa Node.js y PostgreSQL; no guarda datos en el disco efímero del servicio.
+
+## Despliegue
+
+1. Sube este proyecto a un repositorio privado de GitHub.
+2. En Render, crea un **Blueprint** desde ese repositorio y revisa el `render.yaml`.
+3. Antes del primer despliegue, completa `ADMIN_EMAIL` y `ADMIN_PASSWORD` como valores secretos en Render. Usa una contraseña única y larga. Render genera `SESSION_SECRET` y conecta `DATABASE_URL` a PostgreSQL.
+4. Render instala dependencias con `npm install`, inicia con `npm start` y verifica `/api/health`.
+5. Al abrir la app, inicia sesión con el correo y contraseña iniciales. Después puedes crear usuarios desde el registro normal; las cuentas nuevas empiezan con cero créditos.
+
+Render cobra por los recursos de pago especificados en `render.yaml`. Revisa los planes y costos vigentes antes de confirmar la creación del Blueprint. Si quieres probar primero, cambia los planes desde Render a opciones gratuitas cuando estén disponibles; la base gratuita puede tener límites de tiempo y almacenamiento.
+
+## Operación
+
+- El administrador agrega y desactiva servicios, asigna roles, pausa cuentas y ajusta créditos con un motivo registrado.
+- Los operadores pueden revisar solicitudes y actualizar su estado, pero no gestionar usuarios ni el catálogo.
+- Al crear una solicitud, el saldo se valida y descuenta en la misma transacción que registra el pedido.
+- Si un operador marca la solicitud como `Fallida` o `Cancelada`, el saldo se devuelve una sola vez y queda en el historial. `Completada` y `En proceso` no hacen ajustes al saldo.
+- El registro está abierto y siempre crea cuentas `user`; el rol de administrador solo se asigna desde la configuración inicial o por un administrador existente.
+- La asignación de créditos es manual. No se incluye pasarela de pago, integración con proveedores externos ni carga de documentos.
+
+## Desarrollo local
+
+Requiere Node.js 20 o superior y PostgreSQL. Copia `.env.example` a `.env`, crea la base, instala dependencias con `npm install` y ejecuta `npm start`. El servidor crea las tablas al iniciar.
+
+## Seguridad y alcance
+
+Este portal es una base para gestionar servicios administrativos legítimos propios. No está conectado al proveedor/API del HTML de referencia. No publiques credenciales en el frontend ni incluyas datos personales sensibles que no sean necesarios. Para producción, revisa la política de privacidad, limita los campos que se solicitan, añade controles de abuso y configura respaldos de PostgreSQL.

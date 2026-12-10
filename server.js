@@ -1,0 +1,216 @@
+const http = require('node:http');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { promisify } = require('node:util');
+const { Pool } = require('pg');
+
+const scrypt = promisify(crypto.scrypt);
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : undefined, max: 10 });
+const PORT = Number(process.env.PORT || 3000);
+const SECRET = process.env.SESSION_SECRET;
+if (!SECRET || SECRET.length < 32) throw new Error('SESSION_SECRET debe tener al menos 32 caracteres.');
+const ROLES = ['user', 'operator', 'admin'];
+const STATUSES = ['pending', 'processing', 'completed', 'failed', 'cancelled'];
+
+async function init() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user','operator','admin')),
+      balance NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (balance >= 0), active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS services (
+      id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'General',
+      description TEXT NOT NULL DEFAULT '', price NUMERIC(12,2) NOT NULL CHECK (price >= 0),
+      eta TEXT NOT NULL DEFAULT '1–3 días hábiles', active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS orders (
+      id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), service_id BIGINT NOT NULL REFERENCES services(id),
+      service_name TEXT NOT NULL, details JSONB NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending','processing','completed','failed','cancelled')),
+      credits NUMERIC(12,2) NOT NULL, admin_note TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS credit_ledger (
+      id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), order_id BIGINT REFERENCES orders(id),
+      amount NUMERIC(12,2) NOT NULL, kind TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', actor_id BIGINT REFERENCES users(id),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS orders_user_created_idx ON orders(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS ledger_user_created_idx ON credit_ledger(user_id, created_at DESC);
+  `);
+  if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
+    if (process.env.ADMIN_PASSWORD.length < 14) throw new Error('ADMIN_PASSWORD debe tener al menos 14 caracteres.');
+    const email = process.env.ADMIN_EMAIL.trim().toLowerCase();
+    const found = await pool.query('SELECT id FROM users WHERE email=$1', [email]);
+    if (!found.rowCount) {
+      const hash = await hashPassword(process.env.ADMIN_PASSWORD);
+      await pool.query("INSERT INTO users(name,email,password_hash,role) VALUES($1,$2,$3,'admin')", ['Administrador', email, hash]);
+      console.log('Cuenta administradora inicial creada.');
+    }
+  }
+}
+async function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = await scrypt(password, salt, 64);
+  return `${salt}:${derived.toString('hex')}`;
+}
+async function verifyPassword(password, stored) {
+  const [salt, key] = String(stored).split(':');
+  if (!salt || !key) return false;
+  const test = await scrypt(password, salt, 64);
+  return crypto.timingSafeEqual(test, Buffer.from(key, 'hex'));
+}
+function sign(payload) {
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', SECRET).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+function readCookie(req, key) {
+  const pair = (req.headers.cookie || '').split(';').map(x => x.trim()).find(x => x.startsWith(`${key}=`));
+  return pair ? decodeURIComponent(pair.slice(key.length + 1)) : '';
+}
+function sessionPayload(token) {
+  try {
+    const [body, sig] = token.split('.');
+    const expected = crypto.createHmac('sha256', SECRET).update(body).digest();
+    const actual = Buffer.from(sig, 'base64url');
+    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) return null;
+    const data = JSON.parse(Buffer.from(body, 'base64url').toString());
+    return data.exp > Date.now() ? data : null;
+  } catch { return null; }
+}
+function send(res, code, data, headers = {}) {
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...headers });
+  res.end(JSON.stringify(data));
+}
+function cookie(token, maxAge = 60 * 60 * 24 * 7) {
+  return `portal_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`;
+}
+async function body(req) {
+  let raw = ''; for await (const chunk of req) { raw += chunk; if (raw.length > 1_000_000) throw Object.assign(new Error('Solicitud demasiado grande.'), { status: 413 }); }
+  return raw ? JSON.parse(raw) : {};
+}
+const cleanUser = ({ id, name, email, role, balance, active, created_at }) => ({ id, name, email, role, balance: Number(balance), active, createdAt: created_at });
+async function auth(req) {
+  const session = sessionPayload(readCookie(req, 'portal_session'));
+  if (!session) return null;
+  const result = await pool.query('SELECT id,name,email,role,balance,active,created_at FROM users WHERE id=$1', [session.id]);
+  return result.rowCount && result.rows[0].active ? cleanUser(result.rows[0]) : null;
+}
+function requireRole(user, roles) { return user && roles.includes(user.role); }
+function validEmail(email) { return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '')); }
+function validText(value, max = 160) { return typeof value === 'string' && value.trim().length > 0 && value.trim().length <= max; }
+
+async function route(req, res) {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const p = url.pathname;
+  if (req.method === 'GET' && p === '/api/health') return send(res, 200, { ok: true });
+  if (req.method === 'GET' && p === '/') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(require('node:fs').readFileSync(path.join(__dirname, 'public', 'index.html'))); }
+  if (req.method === 'GET' && p.startsWith('/')) {
+    const file = p === '/' ? 'index.html' : path.basename(p);
+    const mime = file.endsWith('.css') ? 'text/css; charset=utf-8' : file.endsWith('.js') ? 'text/javascript; charset=utf-8' : null;
+    if (mime && ['app.js','styles.css'].includes(file)) { res.writeHead(200, { 'content-type': mime, 'cache-control': 'no-cache' }); return res.end(require('node:fs').readFileSync(path.join(__dirname, 'public', file))); }
+  }
+  if (req.method === 'POST' && p === '/api/auth/register') {
+    const b = await body(req); const name = String(b.name || '').trim(); const email = String(b.email || '').trim().toLowerCase();
+    if (!validText(name, 100) || !validEmail(email) || typeof b.password !== 'string' || b.password.length < 10 || b.password.length > 200) return send(res, 400, { error: 'Revisa tus datos. La contraseña debe tener al menos 10 caracteres.' });
+    const hash = await hashPassword(b.password);
+    try {
+      const r = await pool.query("INSERT INTO users(name,email,password_hash) VALUES($1,$2,$3) RETURNING id", [name,email,hash]);
+      return send(res, 201, { ok: true }, { 'set-cookie': cookie(sign({ id: r.rows[0].id, exp: Date.now() + 7 * 864e5 })) });
+    } catch (e) { if (e.code === '23505') return send(res, 409, { error: 'Ese correo ya tiene una cuenta.' }); throw e; }
+  }
+  if (req.method === 'POST' && p === '/api/auth/login') {
+    const b = await body(req); const email = String(b.email || '').trim().toLowerCase();
+    const r = await pool.query('SELECT id,password_hash,active FROM users WHERE email=$1', [email]);
+    if (!r.rowCount || !r.rows[0].active || !(await verifyPassword(String(b.password || ''), r.rows[0].password_hash))) return send(res, 401, { error: 'Correo o contraseña incorrectos.' });
+    return send(res, 200, { ok: true }, { 'set-cookie': cookie(sign({ id: r.rows[0].id, exp: Date.now() + 7 * 864e5 })) });
+  }
+  if (req.method === 'POST' && p === '/api/auth/logout') return send(res, 200, { ok: true }, { 'set-cookie': cookie('', 0) });
+  const user = await auth(req);
+  if (req.method === 'GET' && p === '/api/auth/me') return user ? send(res, 200, { user }) : send(res, 401, { error: 'Inicia sesión.' });
+  if (!user) return send(res, 401, { error: 'Inicia sesión para continuar.' });
+
+  if (req.method === 'GET' && p === '/api/services') {
+    const r = await pool.query('SELECT id,name,category,description,price,eta FROM services WHERE active=TRUE ORDER BY category,name');
+    return send(res, 200, { services: r.rows.map(x => ({ ...x, price: Number(x.price) })) });
+  }
+  if (req.method === 'GET' && p === '/api/orders') {
+    const admin = requireRole(user, ['admin','operator']);
+    const r = admin
+      ? await pool.query('SELECT o.*,u.name AS customer_name FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC LIMIT 200')
+      : await pool.query('SELECT * FROM orders WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100', [user.id]);
+    return send(res, 200, { orders: r.rows.map(x => ({ id:x.id,userId:x.user_id,customerName:x.customer_name,serviceId:x.service_id,serviceName:x.service_name,details:x.details,status:x.status,credits:Number(x.credits),adminNote:x.admin_note,createdAt:x.created_at,updatedAt:x.updated_at })) });
+  }
+  if (req.method === 'POST' && p === '/api/orders') {
+    const b = await body(req); const conn = await pool.connect();
+    try {
+      await conn.query('BEGIN');
+      const service = await conn.query('SELECT * FROM services WHERE id=$1 AND active=TRUE FOR SHARE', [b.serviceId]);
+      if (!service.rowCount) { await conn.query('ROLLBACK'); return send(res, 404, { error: 'Servicio no disponible.' }); }
+      const account = await conn.query('SELECT balance FROM users WHERE id=$1 FOR UPDATE', [user.id]);
+      const price = Number(service.rows[0].price);
+      if (Number(account.rows[0].balance) < price) { await conn.query('ROLLBACK'); return send(res, 402, { error: 'Créditos insuficientes.' }); }
+      const details = b.details && typeof b.details === 'object' && !Array.isArray(b.details) ? b.details : {};
+      const order = await conn.query("INSERT INTO orders(user_id,service_id,service_name,details,credits) VALUES($1,$2,$3,$4,$5) RETURNING id", [user.id,service.rows[0].id,service.rows[0].name,JSON.stringify(details),price]);
+      await conn.query('UPDATE users SET balance=balance-$1 WHERE id=$2',[price,user.id]);
+      await conn.query("INSERT INTO credit_ledger(user_id,order_id,amount,kind,note,actor_id) VALUES($1,$2,$3,'debit',$4,$1)",[user.id,order.rows[0].id,-price,`Solicitud: ${service.rows[0].name}`]);
+      await conn.query('COMMIT'); return send(res,201,{ok:true,orderId:order.rows[0].id});
+    } catch(e) { await conn.query('ROLLBACK'); throw e; } finally { conn.release(); }
+  }
+  if (req.method === 'GET' && p === '/api/ledger') {
+    const targetId = requireRole(user,['admin']) && url.searchParams.get('userId') ? url.searchParams.get('userId') : user.id;
+    const r=await pool.query('SELECT l.*,u.name AS customer_name FROM credit_ledger l JOIN users u ON u.id=l.user_id WHERE l.user_id=$1 ORDER BY l.created_at DESC LIMIT 100',[targetId]);
+    return send(res,200,{entries:r.rows.map(x=>({id:x.id,userId:x.user_id,customerName:x.customer_name,amount:Number(x.amount),kind:x.kind,note:x.note,createdAt:x.created_at}))});
+  }
+  if (user.role === 'admin' && req.method === 'GET' && p === '/api/admin/users') {
+    const r=await pool.query('SELECT id,name,email,role,balance,active,created_at FROM users ORDER BY created_at DESC LIMIT 300'); return send(res,200,{users:r.rows.map(cleanUser)});
+  }
+  if (user.role === 'admin' && req.method === 'PATCH' && /^\/api\/admin\/users\/\d+$/.test(p)) {
+    const id=p.split('/').pop(), b=await body(req); const conn=await pool.connect();
+    try { await conn.query('BEGIN'); const found=await conn.query('SELECT id FROM users WHERE id=$1 FOR UPDATE',[id]); if(!found.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Usuario no encontrado.'});}
+      if (b.role && !ROLES.includes(b.role)) {await conn.query('ROLLBACK');return send(res,400,{error:'Rol inválido.'});}
+      if (String(id)===String(user.id)&&((b.role&&b.role!=='admin')||b.active===false)) {await conn.query('ROLLBACK');return send(res,400,{error:'No puedes quitarte el rol de administrador ni pausar tu propia cuenta.'});}
+      if (b.role || typeof b.active === 'boolean') await conn.query('UPDATE users SET role=COALESCE($1,role),active=COALESCE($2,active) WHERE id=$3',[b.role || null,typeof b.active==='boolean'?b.active:null,id]);
+      if (b.creditDelta !== undefined) { const delta=Number(b.creditDelta); if(!Number.isFinite(delta)||delta===0||Math.abs(delta)>100000){await conn.query('ROLLBACK');return send(res,400,{error:'Cantidad de créditos inválida.'});}
+        const u=await conn.query('SELECT balance FROM users WHERE id=$1',[id]); if(Number(u.rows[0].balance)+delta<0){await conn.query('ROLLBACK');return send(res,400,{error:'El saldo no puede ser negativo.'});}
+        await conn.query('UPDATE users SET balance=balance+$1 WHERE id=$2',[delta,id]); await conn.query('INSERT INTO credit_ledger(user_id,amount,kind,note,actor_id) VALUES($1,$2,$3,$4,$5)',[id,delta,delta>0?'credit':'adjustment',String(b.note||'Ajuste administrativo').slice(0,200),user.id]); }
+      const updated=await conn.query('SELECT id,name,email,role,balance,active,created_at FROM users WHERE id=$1',[id]); await conn.query('COMMIT'); return send(res,200,{user:cleanUser(updated.rows[0])});
+    } catch(e){await conn.query('ROLLBACK');throw e;}finally{conn.release();}
+  }
+  if (user.role === 'admin' && req.method === 'POST' && p === '/api/admin/services') {
+    const b=await body(req); if(!validText(b.name,140)||!validText(b.category,80)||!Number.isFinite(Number(b.price))||Number(b.price)<0) return send(res,400,{error:'Completa nombre, categoría y precio válido.'});
+    const r=await pool.query('INSERT INTO services(name,category,description,price,eta) VALUES($1,$2,$3,$4,$5) RETURNING *',[b.name.trim(),b.category.trim(),String(b.description||'').slice(0,500),Number(b.price),String(b.eta||'1–3 días hábiles').slice(0,80)]);
+    return send(res,201,{service:r.rows[0]});
+  }
+  if (user.role === 'admin' && req.method === 'PATCH' && /^\/api\/admin\/services\/\d+$/.test(p)) {
+    const id=p.split('/').pop(), b=await body(req); const active=Boolean(b.active);
+    const r=await pool.query('UPDATE services SET active=$1 WHERE id=$2 RETURNING id',[active,id]); return r.rowCount?send(res,200,{ok:true}):send(res,404,{error:'Servicio no encontrado.'});
+  }
+  if (requireRole(user,['admin','operator']) && req.method === 'PATCH' && /^\/api\/admin\/orders\/\d+$/.test(p)) {
+    const id=p.split('/').pop(),b=await body(req); if(!STATUSES.includes(b.status)) return send(res,400,{error:'Estado inválido.'});
+    const conn=await pool.connect(); try { await conn.query('BEGIN'); const q=await conn.query('SELECT * FROM orders WHERE id=$1 FOR UPDATE',[id]); if(!q.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Solicitud no encontrada.'});} const o=q.rows[0];
+      if(['failed','cancelled'].includes(b.status)&&!['failed','cancelled'].includes(o.status)){await conn.query('UPDATE users SET balance=balance+$1 WHERE id=$2',[o.credits,o.user_id]);await conn.query("INSERT INTO credit_ledger(user_id,order_id,amount,kind,note,actor_id) VALUES($1,$2,$3,'refund',$4,$5)",[o.user_id,o.id,o.credits,`Reembolso de solicitud #${o.id}`,user.id]);}
+      const updated=await conn.query('UPDATE orders SET status=$1,admin_note=$2,updated_at=NOW() WHERE id=$3 RETURNING id,status,admin_note',[b.status,String(b.adminNote||'').slice(0,500),id]); await conn.query('COMMIT'); return send(res,200,{order:updated.rows[0]});
+    } catch(e){await conn.query('ROLLBACK');throw e;}finally{conn.release();}
+  }
+  return send(res,404,{error:'Ruta no encontrada.'});
+}
+
+const attempts=new Map();
+const server=http.createServer(async(req,res)=>{
+  res.setHeader('x-frame-options','DENY'); res.setHeader('referrer-policy','strict-origin-when-cross-origin'); res.setHeader('content-security-policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+  const pathName=new URL(req.url,`http://${req.headers.host||'localhost'}`).pathname;
+  if(req.method==='POST'&&['/api/auth/login','/api/auth/register'].includes(pathName)){
+    const forwarded=process.env.NODE_ENV==='production'?(req.headers['x-forwarded-for']||'').split(',').at(-1).trim():'';
+    const ip=forwarded||req.socket.remoteAddress||'unknown',now=Date.now(),prior=attempts.get(ip)||[];const recent=prior.filter(t=>now-t<15*60*1000);
+    if(recent.length>=12)return send(res,429,{error:'Demasiados intentos. Espera 15 minutos y vuelve a intentar.'},{'retry-after':'900'});
+    recent.push(now);attempts.set(ip,recent);if(attempts.size>5000)for(const [key,values] of attempts)if(!values.some(t=>now-t<15*60*1000))attempts.delete(key);
+  }
+  try { if(req.method==='POST'||req.method==='PATCH') { const ct=req.headers['content-type']||''; if(!ct.includes('application/json')) return send(res,415,{error:'Se requiere JSON.'}); }
+    await route(req,res);
+  } catch(e) { if(e instanceof SyntaxError)return send(res,400,{error:'El cuerpo JSON no es válido.'}); console.error(e); if(!res.headersSent) send(res,e.status||500,{error:e.status?e.message:'Ocurrió un error interno.'}); else res.destroy(); }
+});
+init().then(()=>server.listen(PORT,'0.0.0.0',()=>console.log(`Portal listo en el puerto ${PORT}`))).catch(e=>{console.error('No se pudo iniciar el portal:',e);process.exit(1);});

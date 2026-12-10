@@ -1,0 +1,10 @@
+{
+  "name": "docmx-tramites-portal",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Portal de solicitudes administrativas con roles y créditos, listo para Render",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": { "pg": "^8.16.3" }
+}
