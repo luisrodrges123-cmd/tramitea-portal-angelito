@@ -1,4 +1,4 @@
-# Trámitea · portal para Render
+# Trámites Angelito · portal para Render
 
 Portal web de solicitudes con registro, inicio de sesión, roles (`user`, `operator`, `admin`), saldo de créditos, catálogo configurable y seguimiento de solicitudes. Usa Node.js y PostgreSQL; no guarda datos en el disco efímero del servicio.
 
