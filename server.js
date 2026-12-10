@@ -11,6 +11,8 @@ const SECRET = process.env.SESSION_SECRET;
 if (!SECRET || SECRET.length < 32) throw new Error('SESSION_SECRET debe tener al menos 32 caracteres.');
 const ROLES = ['user', 'operator', 'admin'];
 const STATUSES = ['pending', 'processing', 'completed', 'failed', 'cancelled'];
+const IMPORT_CATEGORIES = new Map([['orientacion','Orientación'],['asesoria','Asesoría'],['apoyo administrativo','Apoyo administrativo'],['citas oficiales','Citas oficiales'],['seguimiento','Seguimiento']]);
+const FORBIDDEN_IMPORT_TERMS = /(acta|certificad|t[ií]tulo|diploma|permiso|placa|licencia|c[eé]dula|constancia|curp|rfc|\bnss\b|\bimss\b|infonavit|afore|contrase[nñ]a|password|desbloque|reseteo|cuenta|antecedentes|no penales|m[eé]dic|salud|sindo|sistrap|\bcfe\b|saldo|cr[eé]dito|gen[eé]ric|timbrad|foliad|original)/i;
 
 async function init() {
   await pool.query(`
@@ -185,6 +187,21 @@ async function route(req, res) {
         await conn.query('UPDATE users SET balance=balance+$1 WHERE id=$2',[delta,id]); await conn.query('INSERT INTO credit_ledger(user_id,amount,kind,note,actor_id) VALUES($1,$2,$3,$4,$5)',[id,delta,delta>0?'credit':'adjustment',String(b.note||'Ajuste administrativo').slice(0,200),user.id]); }
       const updated=await conn.query('SELECT id,name,email,role,balance,active,created_at FROM users WHERE id=$1',[id]); await conn.query('COMMIT'); return send(res,200,{user:cleanUser(updated.rows[0])});
     } catch(e){await conn.query('ROLLBACK');throw e;}finally{conn.release();}
+  }
+  if (user.role === 'admin' && req.method === 'POST' && p === '/api/admin/services/import') {
+    const b=await body(req); if(!Array.isArray(b.services)||!b.services.length||b.services.length>100)return send(res,400,{error:'El archivo debe contener de 1 a 100 servicios.'});
+    const services=[];
+    for(let i=0;i<b.services.length;i++){
+      const s=b.services[i];if(!s||typeof s!=='object'||Array.isArray(s))return send(res,400,{error:`Fila ${i+1}: se esperaba un objeto de servicio.`});
+      const name=String(s.name||'').trim(),categoryKey=String(s.category||'').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,''),category=IMPORT_CATEGORIES.get(categoryKey),description=String(s.description||'').trim(),eta=String(s.eta||'').trim(),price=Number(s.price);
+      if(!validText(name,140))return send(res,400,{error:`Fila ${i+1}: nombre inválido.`});
+      if(!category)return send(res,400,{error:`Fila ${i+1}: categoría no permitida.`});
+      if(!validText(description,500)||!validText(eta,80)||!Number.isFinite(price)||price<0||price>100000)return send(res,400,{error:`Fila ${i+1}: descripción, tiempo o precio inválido.`});
+      if(FORBIDDEN_IMPORT_TERMS.test(`${name} ${category} ${description}`))return send(res,400,{error:`Fila ${i+1}: solo se aceptan servicios de orientación y apoyo administrativo; se excluyen emisión de documentos, acceso a cuentas y consultas de registros sensibles.`});
+      services.push({name,category,description,eta,price});
+    }
+    const conn=await pool.connect();let imported=0,skipped=0;
+    try{await conn.query('BEGIN');for(const s of services){const duplicate=await conn.query('SELECT id FROM services WHERE LOWER(name)=LOWER($1) AND LOWER(category)=LOWER($2) LIMIT 1',[s.name,s.category]);if(duplicate.rowCount){skipped++;continue}await conn.query('INSERT INTO services(name,category,description,price,eta) VALUES($1,$2,$3,$4,$5)',[s.name,s.category,s.description,s.price,s.eta]);imported++;}await conn.query('COMMIT');return send(res,201,{ok:true,imported,skipped});}catch(e){await conn.query('ROLLBACK');throw e;}finally{conn.release();}
   }
   if (user.role === 'admin' && req.method === 'POST' && p === '/api/admin/services') {
     const b=await body(req); if(!validText(b.name,140)||!validText(b.category,80)||!Number.isFinite(Number(b.price))||Number(b.price)<0) return send(res,400,{error:'Completa nombre, categoría y precio válido.'});
