@@ -358,3 +358,13 @@ footer{border-color:#e6ebf1;color:#8490a3}
   .market-card .service-foot{padding-top:12px}
   .market-card-action{min-height:46px}
 }
+
+
+/* Logos por tipo de servicio */
+.market-brand-logo{position:relative;z-index:2;width:102px;height:52px;object-fit:contain;filter:drop-shadow(0 3px 5px #0d1f2620)}
+.market-document-actas{background:radial-gradient(circle at 15% 15%,#ffffff24,transparent 36%),linear-gradient(135deg,#163b36,#26785f 65%,#0f594d)}
+.market-document-sat{background:radial-gradient(circle at 18% 15%,#ffffff22,transparent 34%),linear-gradient(135deg,#152544,#28598b 64%,#173b67)}
+.market-document-cfe{background:radial-gradient(circle at 16% 16%,#ffffff22,transparent 34%),linear-gradient(135deg,#12382f,#19754e 62%,#104d3d)}
+.market-document-actas:before,.market-document-sat:before,.market-document-cfe:before{background:linear-gradient(180deg,#fff,#f0f6f2)}
+@media(max-width:700px){.market-brand-logo{width:96px;height:49px}}
+.document-seal .detail-brand-logo{width:36px;height:17px;object-fit:contain}
