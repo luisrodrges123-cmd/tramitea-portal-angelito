@@ -1,0 +1,466 @@
+{
+  "acta-defuncion-730": [
+    "curp"
+  ],
+  "acta-defuncion-830": [
+    "curp"
+  ],
+  "acta-defuncion-foliada-rapida": [
+    "curp"
+  ],
+  "acta-defuncion-rapida": [
+    "curp"
+  ],
+  "acta-divorcio-730": [
+    "curp"
+  ],
+  "acta-divorcio-830": [
+    "curp"
+  ],
+  "acta-divorcio-foliada-rapida": [
+    "curp"
+  ],
+  "acta-divorcio-rapida": [
+    "curp"
+  ],
+  "acta-matrimonio-730": [
+    "curpEsposa",
+    "curpEsposo"
+  ],
+  "acta-matrimonio-830": [
+    "curpEsposa",
+    "curpEsposo"
+  ],
+  "acta-matrimonio-foliada-rapida": [
+    "curpEsposa",
+    "curpEsposo"
+  ],
+  "acta-matrimonio-rapida": [
+    "curpEsposa",
+    "curpEsposo"
+  ],
+  "acta-nacimiento-730": [
+    "curp"
+  ],
+  "acta-nacimiento-830": [
+    "curp"
+  ],
+  "acta-nacimiento-foliada-rapida": [
+    "curp"
+  ],
+  "acta-nacimiento-rapida": [
+    "curp"
+  ],
+  "afore-contrasena": [
+    "curp"
+  ],
+  "afore-localizacion": [
+    "curp"
+  ],
+  "afore-localizacion-detallado": [
+    "curp"
+  ],
+  "afore-perfil": [
+    "curp"
+  ],
+  "alta-imss-mensual": [
+    "curp",
+    "nss",
+    "nombreCompleto",
+    "correo"
+  ],
+  "antecedentes-no-penales-federal": [
+    "curp",
+    "nombreInstitucion"
+  ],
+  "asignacion-nss": [
+    "curp",
+    "estado",
+    "municipio",
+    "colonia",
+    "codigoPostal",
+    "calle",
+    "clinicaCercana",
+    "numeroExterior",
+    "numeroInterior"
+  ],
+  "aviso-retencion": [
+    "nss"
+  ],
+  "cambio-contrasena-mejoravit": [
+    "nss"
+  ],
+  "cedula-datos-fiscales": [
+    "curp"
+  ],
+  "cedula-profesional": [
+    "nombreCompleto",
+    "curp",
+    "carrera",
+    "universidad",
+    "fechaInicio",
+    "fechaTermino",
+    "estado"
+  ],
+  "certificado-bachillerato-dgeti": [
+    "curp",
+    "anioConclusion"
+  ],
+  "certificado-derechos-su63": [
+    "curp",
+    "nss"
+  ],
+  "certificado-medico-imss": [
+    "curp",
+    "name",
+    "age",
+    "weight",
+    "height",
+    "bloodType",
+    "umf"
+  ],
+  "certificado-personalizado": [
+    "nombreCompleto",
+    "curp",
+    "escolaridad",
+    "cct",
+    "institucion",
+    "promedio",
+    "estado",
+    "municipio",
+    "anioEmision"
+  ],
+  "certificado-primaria-inea": [
+    "curp",
+    "fechaConclusion"
+  ],
+  "certificado-secundaria-inea": [
+    "curp",
+    "fechaConclusion"
+  ],
+  "cita-contribuyente": [
+    "curp",
+    "tipoCita",
+    "estado",
+    "modulo"
+  ],
+  "constancia-fiscal-rfc-idcif": [
+    "rfc",
+    "idcif"
+  ],
+  "constancia-intereses-infonavit": [
+    "nss"
+  ],
+  "constancia-no-inhabilitacion": [
+    "curp"
+  ],
+  "consulta-datos-infonavit": [
+    "nss"
+  ],
+  "consulta-saldo-detallado-infonavit": [
+    "nss"
+  ],
+  "consulta-saldo-infonavit": [
+    "nss"
+  ],
+  "correccion-rfc-infonavit": [
+    "nss",
+    "telefono",
+    "correo"
+  ],
+  "crear-cuenta-infonavit": [
+    "nss",
+    "nombre",
+    "apellidoPaterno",
+    "apellidoMaterno",
+    "correo",
+    "celular",
+    "curp",
+    "rfc"
+  ],
+  "csf-curp-clon": [
+    "curp",
+    "lugarEmision"
+  ],
+  "csf-curp-dia-despues": [
+    "curp"
+  ],
+  "csf-curp-estandar": [
+    "curp"
+  ],
+  "csf-curp-express": [
+    "curp"
+  ],
+  "csf-curp-inmediato": [
+    "curp"
+  ],
+  "csf-curp-original": [
+    "curp"
+  ],
+  "csf-persona-moral-timbrada": [
+    "rfc"
+  ],
+  "csf-rfc-idcif": [
+    "rfc",
+    "idcif"
+  ],
+  "cuenta-diario-sat": [
+    "curp"
+  ],
+  "curp-a-rfc": [
+    "curp"
+  ],
+  "curp-actualizada": [
+    "curp"
+  ],
+  "curp-estado-emergencia": [
+    "curp"
+  ],
+  "desbloqueo-buro-oci": [
+    "nss",
+    "rfc"
+  ],
+  "desvinculacion-dispositivo-infonavit": [
+    "curp",
+    "nss"
+  ],
+  "eliminar-cuenta-mejoravit": [
+    "nss"
+  ],
+  "estado-cuenta-historico-infonavit": [
+    "nss"
+  ],
+  "estado-cuenta-mensual-infonavit": [
+    "nss"
+  ],
+  "localizar-idcif-dia-despues": [
+    "curp"
+  ],
+  "localizar-idcif-estandar": [
+    "curp"
+  ],
+  "localizar-idcif-express": [
+    "curp"
+  ],
+  "localizar-idcif-inmediato": [
+    "curp"
+  ],
+  "localizar-nss": [
+    "curp"
+  ],
+  "no-afiliacion-issste": [
+    "curp"
+  ],
+  "opinion-cumplimiento": [
+    "curp"
+  ],
+  "pantalla-asignacion": [
+    "nss"
+  ],
+  "pantalla-cfdi": [
+    "nss"
+  ],
+  "pantalla-detalle-prestamos": [
+    "nss"
+  ],
+  "pantalla-dictamen-st3": [
+    "nss"
+  ],
+  "pantalla-dictamen-st4": [
+    "nss"
+  ],
+  "pantalla-direccion-telefono": [
+    "nss"
+  ],
+  "pantalla-informe": [
+    "nss"
+  ],
+  "pantalla-viudez-completa": [
+    "nss"
+  ],
+  "permiso-conducir-aguascalientes": [
+    "nombreCompleto",
+    "marca",
+    "modelo",
+    "anioVehiculo",
+    "color",
+    "numeroSerie",
+    "numeroMotor"
+  ],
+  "permiso-conducir-chiapas": [
+    "nombreCompleto",
+    "rfc",
+    "tipoVehiculo",
+    "marca",
+    "modelo",
+    "anioVehiculo",
+    "numeroSerie",
+    "numeroMotor"
+  ],
+  "permiso-conducir-colima": [
+    "nombreCompleto",
+    "rfc",
+    "marca",
+    "modelo",
+    "numeroSerie",
+    "numeroMotor",
+    "claveVehicular",
+    "anioVehiculo"
+  ],
+  "permiso-conducir-copalillo": [
+    "marca",
+    "linea",
+    "modelo",
+    "color",
+    "numeroSerie",
+    "numeroMotor",
+    "nombreCompleto",
+    "domicilio"
+  ],
+  "permiso-conducir-huitzuco": [
+    "marca",
+    "linea",
+    "modelo",
+    "color",
+    "numeroSerie",
+    "numeroMotor",
+    "nombreCompleto",
+    "rfc",
+    "domicilio"
+  ],
+  "permiso-conducir-jalisco": [
+    "nombreCompleto",
+    "marca",
+    "modeloVehiculo",
+    "anioVehiculo",
+    "color",
+    "numeroSerie"
+  ],
+  "permiso-conducir-tlapa": [
+    "marca",
+    "linea",
+    "modelo",
+    "color",
+    "numeroSerie",
+    "numeroMotor",
+    "nombreCompleto",
+    "tipoVehiculo",
+    "rfc",
+    "domicilio"
+  ],
+  "precalificacion-bansefi": [
+    "nss",
+    "fechaNacimiento"
+  ],
+  "precalificacion-desbloqueo-infonavit": [
+    "nss",
+    "fechaNacimiento"
+  ],
+  "precalificacion-mejoravit": [
+    "nss",
+    "fechaNacimiento"
+  ],
+  "recibo-cfe": [
+    "numeroServicioCfe",
+    "nombreTitularCfe",
+    "totalPagarCfe"
+  ],
+  "refacturacion": [
+    "nombreCompleto",
+    "tipoVehiculo",
+    "linea",
+    "modelo",
+    "marca",
+    "numeroSerie",
+    "numeroMotor",
+    "tipoCombustible",
+    "cilindros",
+    "cilindraje",
+    "tipoTransmision",
+    "cantidadPuertas",
+    "cantidadPasajeros",
+    "color",
+    "anexos",
+    "valorFactura",
+    "domicilio",
+    "rfc"
+  ],
+  "registro-nuevo-infonavit": [
+    "nss",
+    "nombre",
+    "apellidos",
+    "correo",
+    "celular"
+  ],
+  "relaciones-laborales-infonavit": [
+    "nss"
+  ],
+  "reseteo-completo-infonavit": [
+    "nss"
+  ],
+  "reseteo-contrasena-infonavit": [
+    "nss"
+  ],
+  "resumen-movimientos-infonavit": [
+    "nss"
+  ],
+  "semanas-cotizadas-detalladas": [
+    "curp"
+  ],
+  "semanas-cotizadas-sencilla": [
+    "curp"
+  ],
+  "sindo-alfanumerico": [
+    "nss"
+  ],
+  "sindo-canase": [
+    "nss"
+  ],
+  "sindo-completo": [
+    "nss"
+  ],
+  "sindo-pantalla-f3": [
+    "nss"
+  ],
+  "sindo-pension": [
+    "nss"
+  ],
+  "sindo-ultimo-retiro": [
+    "nss"
+  ],
+  "sistrap-pension-general": [
+    "nss"
+  ],
+  "sistrap-pension-nomina": [
+    "nss"
+  ],
+  "titulo-profesional": [
+    "nombreCompleto",
+    "curp",
+    "carrera",
+    "universidad",
+    "fechaInicio",
+    "fechaTermino",
+    "estado"
+  ],
+  "vigencia-derechos-detalladas": [
+    "curp"
+  ],
+  "no-deudor-alimentario": [
+    "curp"
+  ],
+  "cfe-numero-servicio": [
+    "numeroServicioCfe"
+  ],
+  "subdelegacion-semanas-sencilla": [
+    "nss",
+    "curp"
+  ],
+  "subdelegacion-semanas-detallada": [
+    "nss",
+    "curp"
+  ],
+  "cuenta-unica-dario": [],
+  "desbloqueo-cambio-contrasena-infonavit": [],
+  "vigencia-de-derechos": []
+}
