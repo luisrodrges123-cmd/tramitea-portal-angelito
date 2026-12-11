@@ -219,6 +219,30 @@ async function createDocmxOrderForLocal(localOrderId){
   }
 }
 
+
+const docmxOrderQueue=[];
+const docmxQueuedIds=new Set();
+let processingDocmxQueue=false;
+function scheduleDocmxOrder(localOrderId,delayMs=0){
+  const id=String(localOrderId);if(!/^\d+$/.test(id)||docmxQueuedIds.has(id))return;
+  docmxQueuedIds.add(id);
+  const enqueue=()=>{docmxOrderQueue.push(id);void drainDocmxOrderQueue()};
+  if(delayMs>0){const timer=setTimeout(enqueue,delayMs);timer.unref?.()}else setImmediate(enqueue);
+}
+async function drainDocmxOrderQueue(){
+  if(processingDocmxQueue)return;processingDocmxQueue=true;
+  try{
+    while(docmxOrderQueue.length){const id=docmxOrderQueue.shift();let retryDelay=0;
+      try{await createDocmxOrderForLocal(id)}catch(err){if(err.retryable){retryDelay=Math.max(5000,Math.min((Number(err.retryAfter)||10)*1000,900000));console.warn('DocMX order queued for background retry',{orderId:id,retryDelay})}}
+      finally{docmxQueuedIds.delete(id);if(retryDelay)scheduleDocmxOrder(id,retryDelay)}
+    }
+  }finally{processingDocmxQueue=false;if(docmxOrderQueue.length)setImmediate(()=>void drainDocmxOrderQueue())}
+}
+async function resumePendingDocmxOrders(){
+  const pending=await pool.query("SELECT o.id FROM orders o JOIN services s ON s.id=o.service_id WHERE s.provider_service_id IS NOT NULL AND o.status='pending' AND o.provider_order_id IS NULL ORDER BY o.created_at ASC LIMIT 500");
+  pending.rows.forEach((row,index)=>scheduleDocmxOrder(row.id,Math.min(index*10,5000)));
+}
+
 async function route(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const p = url.pathname;
@@ -344,7 +368,7 @@ async function route(req, res) {
   if(req.method==='GET'&&/^\/api\/orders\/\d+$/.test(p)){
     const id=p.split('/').pop(),manage=requireRole(user,['admin','operator']),found=await pool.query('SELECT o.*,s.provider_service_id FROM orders o JOIN services s ON s.id=o.service_id WHERE o.id=$1',[id]);
     if(!found.rowCount||(!manage&&String(found.rows[0].user_id)!==String(user.id)))return send(res,404,{error:'Solicitud no encontrada.'});
-    let order=found.rows[0];if(!order.provider_service_id||['completed','failed','cancelled'].includes(order.status))return send(res,200,{order:publicOrder(order)});
+    let order=found.rows[0];if(!order.provider_service_id||['completed','failed','cancelled'].includes(order.status))return send(res,200,{order:publicOrder(order)});if(!order.provider_order_id&&docmxQueuedIds.has(String(order.id)))return send(res,200,{order:publicOrder(order),queued:true});
     const lastCheck=order.provider_checked_at?new Date(order.provider_checked_at).getTime():0,remaining=Math.ceil((lastCheck+30000-Date.now())/1000);
     if(remaining>0)return send(res,429,{error:'Espera antes de consultar de nuevo esta orden.',retry_after:remaining,order:publicOrder(order)},{'retry-after':String(remaining)});
     try{
@@ -369,10 +393,10 @@ async function route(req, res) {
   if (req.method === 'POST' && p === '/api/orders') {
     const b=await body(req),externalOrderId=String(b.external_order_id||'');
     if(!/^[a-zA-Z0-9_-]{1,128}$/.test(externalOrderId))return send(res,400,{error:'Falta un external_order_id único (1–128 letras, números, guion o guion bajo).'});
-    const conn=await pool.connect();let localOrderId,duplicate=false;
+    const conn=await pool.connect();let localOrderId,duplicate=false,balanceAfter=0;
     try{
       await conn.query('BEGIN');
-      const account=await conn.query('SELECT balance FROM users WHERE id=$1 FOR UPDATE',[user.id]);
+      const account=await conn.query('SELECT balance FROM users WHERE id=$1 FOR UPDATE',[user.id]);balanceAfter=Number(account.rows[0].balance);
       const prior=await conn.query('SELECT id FROM orders WHERE user_id=$1 AND external_order_id=$2',[user.id,externalOrderId]);
       if(prior.rowCount){localOrderId=prior.rows[0].id;duplicate=true;await conn.query('COMMIT');}
       else{
@@ -380,7 +404,7 @@ async function route(req, res) {
         if(!service.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Servicio no disponible.'});}
         const details=b.details&&typeof b.details==='object'&&!Array.isArray(b.details)?b.details:{};
         const detailsError=validateOrderDetails(service.rows[0],details);if(detailsError){await conn.query('ROLLBACK');return send(res,400,{error:detailsError});}
-        const price=Number(service.rows[0].effective_price);if(Number(account.rows[0].balance)<price){await conn.query('ROLLBACK');return send(res,402,{error:'Créditos insuficientes.'});}
+        const price=Number(service.rows[0].effective_price);if(Number(account.rows[0].balance)<price){await conn.query('ROLLBACK');return send(res,402,{error:'Créditos insuficientes.'});}balanceAfter-=price;
         const providerExternalId=service.rows[0].provider_service_id?providerFolio(user.id,externalOrderId):null;
         const order=await conn.query("INSERT INTO orders(user_id,service_id,service_name,external_order_id,provider_external_order_id,details,credits) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",[user.id,service.rows[0].id,service.rows[0].name,externalOrderId,providerExternalId,JSON.stringify(details),price]);
         localOrderId=order.rows[0].id;await conn.query('UPDATE users SET balance=balance-$1 WHERE id=$2',[price,user.id]);
@@ -388,8 +412,9 @@ async function route(req, res) {
         await conn.query('COMMIT');
       }
     }catch(err){await conn.query('ROLLBACK');throw err;}finally{conn.release();}
-    try{const order=await createDocmxOrderForLocal(localOrderId);if(order?.status==='failed')return send(res,502,{error:order.provider_error||'DocMX rechazó la orden; los créditos locales fueron devueltos.',retryable:false,orderId:localOrderId});return send(res,duplicate?200:201,{ok:true,orderId:localOrderId,external_order_id:externalOrderId,providerOrderId:order?.provider_order_id||null,status:order?.status||'pending',duplicate});}
-    catch(err){return send(res,err.status===429?429:503,{error:err.message,retryable:true,retry_after:err.retryAfter||0,orderId:localOrderId,external_order_id:externalOrderId},err.retryAfter?{'retry-after':String(err.retryAfter)}:{});}
+    const stored=await pool.query('SELECT o.*,u.name AS customer_name FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=$1',[localOrderId]),order=stored.rows[0];
+    scheduleDocmxOrder(localOrderId);
+    return send(res,duplicate?200:201,{ok:true,orderId:localOrderId,external_order_id:externalOrderId,providerOrderId:order.provider_order_id||null,status:order.status,duplicate,balance:balanceAfter,processingQueued:Boolean(order.provider_external_order_id&&!order.provider_order_id),order:publicOrder(order)});
   }
   if (req.method === 'POST' && p === '/api/orders/batch') {
     const b=await body(req);
@@ -397,10 +422,10 @@ async function route(req, res) {
     const items=b.orders;
     if(items.some(x=>!x||!/^\d+$/.test(String(x.serviceId))||! /^[a-zA-Z0-9_-]{1,128}$/.test(String(x.external_order_id||'')))||new Set(items.map(x=>x.external_order_id)).size!==items.length)return send(res,400,{error:'Cada registro necesita servicio y folio único válido.'});
     if(new Set(items.map(x=>String(x.serviceId))).size!==1)return send(res,400,{error:'Todos los registros del lote deben ser del mismo servicio.'});
-    const conn=await pool.connect();let orderIds=[],isDuplicate=false,serviceRow;
+    const conn=await pool.connect();let orderIds=[],isDuplicate=false,serviceRow,balanceAfter=0;
     try{
       await conn.query('BEGIN');
-      const account=await conn.query('SELECT balance FROM users WHERE id=$1 FOR UPDATE',[user.id]);
+      const account=await conn.query('SELECT balance FROM users WHERE id=$1 FOR UPDATE',[user.id]);balanceAfter=Number(account.rows[0].balance);
       const ids=items.map(x=>x.external_order_id);
       const existing=await conn.query('SELECT id,external_order_id FROM orders WHERE user_id=$1 AND external_order_id=ANY($2::text[])',[user.id,ids]);
       if(existing.rowCount===items.length){const byFolio=new Map(existing.rows.map(x=>[x.external_order_id,x.id]));orderIds=ids.map(x=>byFolio.get(x));isDuplicate=true;await conn.query('COMMIT');}
@@ -410,7 +435,7 @@ async function route(req, res) {
         if(!service.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Servicio no disponible.'});}serviceRow=service.rows[0];
         const details=items.map(x=>x.details&&typeof x.details==='object'&&!Array.isArray(x.details)?x.details:{});
         for(const d of details){const err=validateOrderDetails(serviceRow,d);if(err){await conn.query('ROLLBACK');return send(res,400,{error:err});}}
-        const price=Number(serviceRow.effective_price),total=price*items.length;
+        const price=Number(serviceRow.effective_price),total=price*items.length;balanceAfter-=total;
         if(Number(account.rows[0].balance)<total){await conn.query('ROLLBACK');return send(res,402,{error:'Saldo insuficiente para todo el lote.',balance:Number(account.rows[0].balance),required:total});}
         for(let i=0;i<items.length;i++){
           const externalProviderId=serviceRow.provider_service_id?providerFolio(user.id,items[i].external_order_id):null;
@@ -420,9 +445,9 @@ async function route(req, res) {
         await conn.query('UPDATE users SET balance=balance-$1 WHERE id=$2',[total,user.id]);await conn.query('COMMIT');
       }
     }catch(e){await conn.query('ROLLBACK');throw e;}finally{conn.release();}
-    const orders=[],retryErrors=[];for(const id of orderIds){try{orders.push(await createDocmxOrderForLocal(id));}catch(err){retryErrors.push({orderId:id,error:err.message,retryAfter:err.retryAfter||0,status:err.status||0});}}
-    if(retryErrors.length){const retryAfter=Math.max(0,...retryErrors.map(x=>x.retryAfter));return send(res,retryErrors.some(x=>x.status===429)?429:503,{error:'El lote quedó guardado. Reintenta con los mismos folios para confirmar las órdenes pendientes.',retryable:true,retry_after:retryAfter,orderIds,retryErrors},retryAfter?{'retry-after':String(retryAfter)}:{});}
-    return send(res,isDuplicate?200:201,{ok:true,duplicate:isDuplicate,orderIds,orders:orders.map(o=>({id:o?.id,status:o?.status||'pending',providerOrderId:o?.provider_order_id||null,providerError:o?.provider_error||''}))});
+    const saved=await pool.query('SELECT o.*,u.name AS customer_name FROM orders o JOIN users u ON u.id=o.user_id WHERE o.id=ANY($1::bigint[])',[orderIds]),byId=new Map(saved.rows.map(o=>[String(o.id),o]));
+    const orders=orderIds.map(id=>byId.get(String(id))).filter(Boolean);orderIds.forEach(scheduleDocmxOrder);
+    return send(res,isDuplicate?200:201,{ok:true,duplicate:isDuplicate,orderIds,balance:balanceAfter,orders:orders.map(publicOrder)});
   }
   if (req.method === 'GET' && p === '/api/ledger') {
     const targetId = requireRole(user,['admin']) && url.searchParams.get('userId') ? url.searchParams.get('userId') : user.id;
@@ -550,5 +575,5 @@ const server=http.createServer(async(req,res)=>{
     await route(req,res);
   } catch(e) { if(e instanceof SyntaxError)return send(res,400,{error:'El cuerpo JSON no es válido.'}); console.error(e); if(!res.headersSent) send(res,e.status||500,{error:e.status?e.message:'Ocurrió un error interno.'}); else res.destroy(); }
 });
-init().then(()=>server.listen(PORT,'0.0.0.0',()=>console.log(`Portal listo en el puerto ${PORT}`))).catch(e=>{console.error('No se pudo iniciar el portal:',e);process.exit(1);});
+init().then(()=>{server.listen(PORT,'0.0.0.0',()=>console.log(`Portal listo en el puerto ${PORT}`));resumePendingDocmxOrders().catch(e=>console.warn('No se pudo reanudar la cola DocMX',{code:e.code||'unknown'}));}).catch(e=>{console.error('No se pudo iniciar el portal:',e);process.exit(1);});
 

@@ -212,11 +212,12 @@ footer{border-color:#e6ebf1;color:#8490a3}
 .button.small{min-height:38px}
 .button:focus-visible,.nav-item:focus-visible,.text-button:focus-visible{outline:3px solid #43a48366;outline-offset:2px}
 .admin-tools{flex-wrap:wrap}
-.market-card{cursor:default}
-.market-card:hover{transform:none;box-shadow:0 8px 20px #1018280d;border-color:#d8e2dc}
-.market-card:focus-within{border-color:#63aa8a;box-shadow:0 0 0 3px #58a88419}
+.market-card{cursor:pointer;transition:transform .16s ease,box-shadow .16s ease,border-color .16s ease}
+.market-card:hover,.market-card:focus-visible{transform:translateY(-2px);box-shadow:0 12px 26px #10182813;border-color:#63aa8a}
+.market-card:focus-visible{outline:3px solid #58a88455;outline-offset:2px}
 .market-card .service-foot{gap:12px}
-.market-detail-button{min-width:126px}
+.market-card-action{min-height:40px;min-width:145px;padding:0 14px;display:inline-flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid #cfe4d9;border-radius:10px;background:#f0f8f4;color:#176b4e;font-size:12px;font-weight:700}
+.market-card-action span:last-child{font-size:17px;line-height:1}
 .service-detail-layout{grid-template-columns:minmax(250px,.75fr) minmax(0,1.25fr)}
 .detail-request-panel{min-width:0}
 @media(min-width:701px) and (max-width:1100px){
@@ -264,7 +265,7 @@ footer{border-color:#e6ebf1;color:#8490a3}
   .market-card .service-foot>div{display:flex;align-items:flex-end;justify-content:space-between;gap:10px}
   .market-card .service-price{font-size:16px}
   .market-card .service-eta{font-size:10px;text-align:right}
-  .market-detail-button{width:100%;min-height:46px}
+  .market-card-action{width:100%;min-height:46px}
   .service-detail-layout{grid-template-columns:minmax(0,1fr);gap:13px}
   .service-info-column{grid-template-columns:minmax(0,1fr);gap:12px}
   .document-stage{min-height:175px}
