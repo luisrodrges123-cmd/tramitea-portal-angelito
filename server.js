@@ -161,7 +161,33 @@ async function docmxRequest(endpoint,{method='GET',body:payload}={}) {
     return parsed.data??parsed;
   }catch(err){if(err instanceof DocmxError)throw err;throw new DocmxError('No se pudo confirmar la respuesta de DocMX. Reintenta con el mismo folio.',0,true);}finally{clearTimeout(timer);}
 }
-function normalizeProviderFields(input){let values=input,requiredKeys=null;if(typeof values==='string'){try{values=JSON.parse(values)}catch{values=values.split(/[,;|]/).map(key=>key.trim()).filter(Boolean)}}if(values&&typeof values==='object'&&!Array.isArray(values)){if(Array.isArray(values.required))requiredKeys=new Set(values.required.map(String));if(values.properties&&typeof values.properties==='object'&&!Array.isArray(values.properties))values=Object.entries(values.properties).map(([key,value])=>({key,...(value&&typeof value==='object'?value:{}),required:requiredKeys?requiredKeys.has(key):value?.required}));else{const nested=values.fields??values.form_fields??values.parameters??values.campos??values.inputs;if(Array.isArray(nested)||typeof nested==='string')values=nested;else values=Object.entries(values).map(([key,value])=>typeof value==='object'&&value?{key,...value}:{key,label:String(value||key)})}}if(!Array.isArray(values))return[];return values.slice(0,40).map((field)=>{if(typeof field==='string')field={key:field};const key=String(field.key||field.name||field.field_name||field.field||field.id||field.code||'').trim();if(!/^[A-Za-z][A-Za-z0-9_]{0,49}$/.test(key))return null;const label=String(field.label||field.title||field.display_name||field.description||key.replace(/([a-z])([A-Z])/g,'$1 $2')).slice(0,80);const rawType=String(field.type||field.input_type||field.inputType||'').toLowerCase(),type=['email','number','tel','date','textarea'].includes(rawType)?rawType:'text',rawMax=Number(field.maxLength||field.max_length||field.max||field.validation?.maxLength||200),maxLength=Math.min(500,Math.max(1,Number.isFinite(rawMax)?rawMax:200)),required=field.required!==false&&field.required!=='false'&&field.optional!==true;return{key,label,type,required,maxLength,placeholder:String(field.placeholder||field.example||'').slice(0,100)}}).filter(Boolean);}
+function normalizeProviderFields(input){
+  let values=input,requiredKeys=null;
+  if(typeof values==='string'){
+    const raw=values.trim();
+    try{values=JSON.parse(raw)}catch{values=raw.split(/[,;|\n]/).map(key=>key.trim()).filter(Boolean)}
+  }
+  // DocMX can return required_fields as a single string (for example, "curp").
+  // JSON.parse('curp') fails, while JSON.parse('"curp"') returns a string;
+  // normalize both cases into a list instead of silently dropping the field.
+  if(typeof values==='string')values=values.split(/[,;|\n]/).map(key=>key.trim()).filter(Boolean);
+  if(values&&typeof values==='object'&&!Array.isArray(values)){
+    if(Array.isArray(values.required))requiredKeys=new Set(values.required.map(String));
+    if(values.properties&&typeof values.properties==='object'&&!Array.isArray(values.properties))values=Object.entries(values.properties).map(([key,value])=>({key,...(value&&typeof value==='object'?value:{}),required:requiredKeys?requiredKeys.has(key):value?.required}));
+    else{const nested=values.fields??values.form_fields??values.parameters??values.campos??values.inputs;if(Array.isArray(nested)||typeof nested==='string')values=nested;else values=Object.entries(values).map(([key,value])=>typeof value==='object'&&value?{key,...value}:{key,label:String(value||key)});}
+  }
+  if(!Array.isArray(values))return[];
+  return values.slice(0,40).map(field=>{
+    if(typeof field==='string')field={key:field};
+    const key=String(field.key||field.name||field.field_name||field.field||field.id||field.code||'').trim();
+    if(!/^[A-Za-z][A-Za-z0-9_]{0,49}$/.test(key))return null;
+    const label=String(field.label||field.title||field.display_name||field.description||key.replace(/([a-z])([A-Z])/g,'$1 $2')).slice(0,80);
+    const rawType=String(field.type||field.input_type||field.inputType||'').toLowerCase(),type=['email','number','tel','date','textarea'].includes(rawType)?rawType:'text';
+    const rawMax=Number(field.maxLength||field.max_length||field.max||field.validation?.maxLength||200),maxLength=Math.min(500,Math.max(1,Number.isFinite(rawMax)?rawMax:200));
+    const required=field.required!==false&&field.required!=='false'&&field.optional!==true;
+    return{key,label,type,required,maxLength,placeholder:String(field.placeholder||field.example||'').slice(0,100)};
+  }).filter(Boolean);
+}
 function providerFieldsOf(item){const candidates=[item.fields,item.form_fields,item.parameters,item.input_fields,item.campos,item.form_schema,item.schema,item.form,item.required_fields];return candidates.find(value=>Array.isArray(value)?value.length>0:typeof value==='string'?value.trim().length>0:Boolean(value&&typeof value==='object'&&Object.keys(value).length))??[];}
 function fallbackDocmxFields(serviceId){const fields={'alta-imss-mensual':['curp','nss','nombreCompleto','correo'],'aviso-retencion':['nss']}[String(serviceId||'').toLowerCase()]||[];return normalizeProviderFields(fields);}
 function normalizeDocmxStatus(value){const status=String(value||'pending').toLowerCase();return STATUSES.includes(status)?status:'pending';}
@@ -176,7 +202,7 @@ function serviceFormType(service) {
 function validateOrderDetails(service, details) {
   const type = serviceFormType(service);
   const fields=Array.isArray(service.form_fields)?service.form_fields:[];
-  if (!type&&!fields.length) return service.provider_service_id?'Este servicio todavía no tiene campos sincronizados; no se envió ni cobró la solicitud.':null;
+  if (!type&&!fields.length) return service.provider_service_id?'DocMX no incluyó los campos de captura para este servicio. El administrador debe completar su esquema antes de aceptar solicitudes; no se envió ni cobró.':null;
   if (!details || !details.formData || typeof details.formData !== 'object'||Array.isArray(details.formData)) return 'Completa los campos requeridos del servicio.';
   const f = details.formData;
   if(fields.length){for(const field of fields){const value=String(f[field.key]??'').trim();if(field.required&&value.length===0)return`Falta el campo ${field.label}.`;if(value.length>field.maxLength)return`El campo ${field.label} supera ${field.maxLength} caracteres.`;if(!value)continue;const key=field.key.toLowerCase();if(key==='curp'&&!/^[A-Z0-9]{18}$/i.test(value))return'La CURP debe tener 18 caracteres alfanuméricos.';if(key==='rfc'&&!/^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/i.test(value))return'El RFC debe tener 12 o 13 caracteres con formato válido.';if(key==='idcif'&&!/^[A-Z0-9]{11}$/i.test(value))return'El IdCIF debe tener 11 caracteres alfanuméricos.';if(key==='nss'&&!/^\d{11}$/.test(value))return'El NSS debe tener 11 dígitos.';if(field.type==='email'&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value))return`El correo del campo ${field.label} no es válido.`;}return null;}
@@ -317,12 +343,12 @@ async function route(req, res) {
     let result;try{result=await docmxRequest('/api/b2b/services')}catch(err){return send(res,err.status===429?429:502,{error:err.message,retry_after:err.retryAfter||0},err.retryAfter?{'retry-after':String(err.retryAfter)}:{})}
     const list=Array.isArray(result)?result:[result.services,result.catalog,result.items,result.data?.services,result.data?.items].find(Array.isArray);
     if(!list||!list.length)return send(res,502,{error:'DocMX respondió sin una lista de servicios reconocible o vacía.'});
-    const conn=await pool.connect();let synced=0,skipped=0,totalFields=0,withoutFields=0;
+    const conn=await pool.connect();let synced=0,skipped=0,totalFields=0,withoutFields=0;const withoutFieldServices=[];
     try{await conn.query('BEGIN');for(const item of list){const providerId=String(item.service_id??item.id??'').trim(),name=String(item.name??item.title??'').trim(),category=String(item.category??item.group??'Otros').trim().slice(0,80),description=String(item.description??item.description_text??'Servicio disponible en el catálogo DocMX.').trim().slice(0,500),price=Number(item.price??item.price_mxn),currency=String(item.currency??'MXN').toUpperCase(),eta=String(item.estimated_time??item.eta??'Por confirmar').trim().slice(0,80),providedFields=normalizeProviderFields(providerFieldsOf(item)),fields=providedFields.length?providedFields:fallbackDocmxFields(providerId);
       if(!validText(providerId,140)||!validText(name,140)||currency!=='MXN'||!Number.isFinite(price)||price<0||price>100000){skipped++;continue;}
-      if(fields.length)totalFields+=fields.length;else withoutFields++;
+      if(fields.length)totalFields+=fields.length;else{withoutFields++;withoutFieldServices.push({service_id:providerId,name});}
       await conn.query(`INSERT INTO services(name,category,description,price,provider_price,eta,provider_service_id,form_fields,active) VALUES($1,$2,$3,$4,$4,$5,$6,$7::jsonb,TRUE) ON CONFLICT (provider_service_id) WHERE provider_service_id IS NOT NULL DO UPDATE SET name=EXCLUDED.name,category=EXCLUDED.category,description=EXCLUDED.description,price=CASE WHEN services.price_override THEN services.price ELSE EXCLUDED.price END,provider_price=EXCLUDED.provider_price,eta=EXCLUDED.eta,form_fields=CASE WHEN jsonb_array_length(EXCLUDED.form_fields)>0 THEN EXCLUDED.form_fields ELSE services.form_fields END,active=TRUE`,[name,category||'Otros',description||'Servicio disponible en el catálogo DocMX.',price,eta||'Por confirmar',providerId,JSON.stringify(fields)]);synced++;
-    }const providerIds=list.map(item=>String(item.service_id??item.id??'').trim()).filter(Boolean);if(providerIds.length)await conn.query('UPDATE services SET active=FALSE WHERE provider_service_id IS NOT NULL AND NOT (provider_service_id=ANY($1::text[]))',[providerIds]);await conn.query('COMMIT');return send(res,200,{ok:true,synced,skipped,total:list.length,totalFields,withoutFields});}catch(err){await conn.query('ROLLBACK');throw err;}finally{conn.release();}
+    }const providerIds=list.map(item=>String(item.service_id??item.id??'').trim()).filter(Boolean);if(providerIds.length)await conn.query('UPDATE services SET active=FALSE WHERE provider_service_id IS NOT NULL AND NOT (provider_service_id=ANY($1::text[]))',[providerIds]);await conn.query('COMMIT');return send(res,200,{ok:true,synced,skipped,total:list.length,totalFields,withoutFields,withoutFieldServices});}catch(err){await conn.query('ROLLBACK');throw err;}finally{conn.release();}
   }
   if (req.method === 'GET' && p === '/api/services') {
     const r = await pool.query('SELECT s.id,s.name,s.category,s.description,s.price AS base_price,COALESCE(usp.price,s.price) AS effective_price,s.provider_price,s.price_override,s.eta,s.provider_service_id,s.form_fields FROM services s LEFT JOIN user_service_prices usp ON usp.service_id=s.id AND usp.user_id=$1 WHERE s.active=TRUE ORDER BY s.category,s.name',[user.id]);
