@@ -368,3 +368,12 @@ footer{border-color:#e6ebf1;color:#8490a3}
 .market-document-actas:before,.market-document-sat:before,.market-document-cfe:before{background:linear-gradient(180deg,#fff,#f0f6f2)}
 @media(max-width:700px){.market-brand-logo{width:96px;height:49px}}
 .document-seal .detail-brand-logo{width:36px;height:17px;object-fit:contain}
+
+.market-document-curp{background:linear-gradient(135deg,#142744,#3477b6 64%,#1b4c82)}
+.market-document-imss{background:linear-gradient(135deg,#103b31,#16865c 64%,#155940)}
+.market-document-infonavit{background:linear-gradient(135deg,#472b28,#e37638 62%,#b4522e)}
+.market-document-afore{background:linear-gradient(135deg,#2a2545,#765bc8 64%,#4b377f)}
+.market-document-vehiculos{background:linear-gradient(135deg,#1c2e44,#357cc5 64%,#245483)}
+.market-document-fotos{background:linear-gradient(135deg,#432b37,#d44d78 64%,#9f3859)}
+.market-document-streaming{background:linear-gradient(135deg,#261f46,#6650c7 64%,#47358e)}
+.market-document-tramites{background:linear-gradient(135deg,#17372f,#2d8d6c 64%,#1a644d)}

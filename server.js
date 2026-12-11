@@ -250,7 +250,7 @@ async function route(req, res) {
   if (req.method === 'GET' && p === '/') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(require('node:fs').readFileSync(path.join(__dirname, 'public', 'index.html'))); }
   if (req.method === 'GET' && p.startsWith('/')) {
     const file = p === '/' ? 'index.html' : path.basename(p);
-    const staticTypes = { 'app.js':'text/javascript; charset=utf-8', 'styles.css':'text/css; charset=utf-8', 'logo.jpeg':'image/jpeg', 'logo-actas.svg':'image/svg+xml; charset=utf-8', 'logo-sat.svg':'image/svg+xml; charset=utf-8', 'logo-cfe.svg':'image/svg+xml; charset=utf-8' };
+    const staticTypes = { 'app.js':'text/javascript; charset=utf-8', 'styles.css':'text/css; charset=utf-8', 'logo.jpeg':'image/jpeg', 'logo-actas.svg':'image/svg+xml; charset=utf-8', 'logo-sat.svg':'image/svg+xml; charset=utf-8', 'logo-cfe.svg':'image/svg+xml; charset=utf-8', 'logo-curp.svg':'image/svg+xml; charset=utf-8', 'logo-imss.svg':'image/svg+xml; charset=utf-8', 'logo-infonavit.svg':'image/svg+xml; charset=utf-8', 'logo-afore.svg':'image/svg+xml; charset=utf-8', 'logo-vehiculos.svg':'image/svg+xml; charset=utf-8', 'logo-fotos.svg':'image/svg+xml; charset=utf-8', 'logo-streaming.svg':'image/svg+xml; charset=utf-8', 'logo-tramites.svg':'image/svg+xml; charset=utf-8' };
     const mime = staticTypes[file];
     if (mime) { res.writeHead(200, { 'content-type': mime, 'cache-control': file === 'logo.jpeg' ? 'public, max-age=86400' : 'no-cache' }); return res.end(require('node:fs').readFileSync(path.join(__dirname, 'public', file))); }
   }
