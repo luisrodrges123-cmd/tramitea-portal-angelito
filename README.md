@@ -29,10 +29,11 @@ Portal web de solicitudes con registro, roles (`user`, `operator`, `admin`), cr�
 
 ## Portal y créditos
 
-- El administrador administra usuarios, roles, catálogo y créditos. Los operadores pueden revisar solicitudes del portal.
+- El administrador administra usuarios, roles, catálogo y créditos. También puede asignar un precio por servicio para cada usuario; sin ajuste se aplica el precio general. Los operadores pueden revisar solicitudes del portal.
 - El registro crea cuentas `user` con saldo inicial cero. No hay pasarela de pago; los créditos se asignan manualmente.
 - Los formularios informan que los datos se guardan en el historial y limitan su acceso según los roles. Configura una política de privacidad y concede acceso solo a las cuentas operativas necesarias.
 
 ## Desarrollo local
 
 Requiere Node.js 20 o superior y PostgreSQL. Copia `.env.example` a `.env`, configura una base local, instala dependencias con `npm install` y ejecuta `npm start`. El servidor crea o actualiza las tablas al iniciar.
+

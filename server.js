@@ -28,6 +28,14 @@ async function init() {
       eta TEXT NOT NULL DEFAULT '1–3 días hábiles', provider_service_id TEXT, form_fields JSONB NOT NULL DEFAULT '[]', active BOOLEAN NOT NULL DEFAULT TRUE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS user_service_prices (
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      service_id BIGINT NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+      price NUMERIC(12,2) NOT NULL CHECK (price >= 0 AND price <= 100000),
+      updated_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (user_id, service_id)
+    );
     ALTER TABLE services ADD COLUMN IF NOT EXISTS provider_service_id TEXT;
     ALTER TABLE services ADD COLUMN IF NOT EXISTS form_fields JSONB NOT NULL DEFAULT '[]';
     ALTER TABLE services ADD COLUMN IF NOT EXISTS provider_price NUMERIC(12,2);
@@ -290,8 +298,8 @@ async function route(req, res) {
     }const providerIds=list.map(item=>String(item.service_id??item.id??'').trim()).filter(Boolean);if(providerIds.length)await conn.query('UPDATE services SET active=FALSE WHERE provider_service_id IS NOT NULL AND NOT (provider_service_id=ANY($1::text[]))',[providerIds]);await conn.query('COMMIT');return send(res,200,{ok:true,synced,skipped,total:list.length,totalFields,withoutFields});}catch(err){await conn.query('ROLLBACK');throw err;}finally{conn.release();}
   }
   if (req.method === 'GET' && p === '/api/services') {
-    const r = await pool.query('SELECT id,name,category,description,price,provider_price,price_override,eta,provider_service_id,form_fields FROM services WHERE active=TRUE ORDER BY category,name');
-    return send(res, 200, { services: r.rows.map(x => ({ id:x.id,name:x.name,category:x.category,description:x.description,price:Number(x.price),eta:x.eta,provider_service_id:x.provider_service_id,form_fields:x.form_fields,...(user.role==='admin'?{providerPrice:x.provider_price==null?null:Number(x.provider_price),priceOverride:x.price_override}: {}) })) });
+    const r = await pool.query('SELECT s.id,s.name,s.category,s.description,s.price AS base_price,COALESCE(usp.price,s.price) AS effective_price,s.provider_price,s.price_override,s.eta,s.provider_service_id,s.form_fields FROM services s LEFT JOIN user_service_prices usp ON usp.service_id=s.id AND usp.user_id=$1 WHERE s.active=TRUE ORDER BY s.category,s.name',[user.id]);
+    return send(res, 200, { services: r.rows.map(x => ({ id:x.id,name:x.name,category:x.category,description:x.description,price:Number(x.effective_price),eta:x.eta,provider_service_id:x.provider_service_id,form_fields:x.form_fields,...(user.role==='admin'?{basePrice:Number(x.base_price),providerPrice:x.provider_price==null?null:Number(x.provider_price),priceOverride:x.price_override}: {}) })) });
   }
   if (req.method === 'GET' && p === '/api/orders') {
     const admin = requireRole(user, ['admin','operator']);
@@ -335,11 +343,11 @@ async function route(req, res) {
       const prior=await conn.query('SELECT id FROM orders WHERE user_id=$1 AND external_order_id=$2',[user.id,externalOrderId]);
       if(prior.rowCount){localOrderId=prior.rows[0].id;duplicate=true;await conn.query('COMMIT');}
       else{
-        const service=await conn.query('SELECT * FROM services WHERE id=$1 AND active=TRUE FOR SHARE',[b.serviceId]);
+        const service=await conn.query('SELECT s.*,COALESCE(usp.price,s.price) AS effective_price FROM services s LEFT JOIN user_service_prices usp ON usp.service_id=s.id AND usp.user_id=$2 WHERE s.id=$1 AND s.active=TRUE FOR SHARE OF s',[b.serviceId,user.id]);
         if(!service.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Servicio no disponible.'});}
         const details=b.details&&typeof b.details==='object'&&!Array.isArray(b.details)?b.details:{};
         const detailsError=validateOrderDetails(service.rows[0],details);if(detailsError){await conn.query('ROLLBACK');return send(res,400,{error:detailsError});}
-        const price=Number(service.rows[0].price);if(Number(account.rows[0].balance)<price){await conn.query('ROLLBACK');return send(res,402,{error:'Créditos insuficientes.'});}
+        const price=Number(service.rows[0].effective_price);if(Number(account.rows[0].balance)<price){await conn.query('ROLLBACK');return send(res,402,{error:'Créditos insuficientes.'});}
         const providerExternalId=service.rows[0].provider_service_id?providerFolio(user.id,externalOrderId):null;
         const order=await conn.query("INSERT INTO orders(user_id,service_id,service_name,external_order_id,provider_external_order_id,details,credits) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id",[user.id,service.rows[0].id,service.rows[0].name,externalOrderId,providerExternalId,JSON.stringify(details),price]);
         localOrderId=order.rows[0].id;await conn.query('UPDATE users SET balance=balance-$1 WHERE id=$2',[price,user.id]);
@@ -365,11 +373,11 @@ async function route(req, res) {
       if(existing.rowCount===items.length){const byFolio=new Map(existing.rows.map(x=>[x.external_order_id,x.id]));orderIds=ids.map(x=>byFolio.get(x));isDuplicate=true;await conn.query('COMMIT');}
       else if(existing.rowCount){await conn.query('ROLLBACK');return send(res,409,{error:'El lote quedó parcialmente registrado; revisa tus solicitudes antes de reintentarlo.'});}
       else{
-        const service=await conn.query('SELECT * FROM services WHERE id=$1 AND active=TRUE FOR SHARE',[items[0].serviceId]);
+        const service=await conn.query('SELECT s.*,COALESCE(usp.price,s.price) AS effective_price FROM services s LEFT JOIN user_service_prices usp ON usp.service_id=s.id AND usp.user_id=$2 WHERE s.id=$1 AND s.active=TRUE FOR SHARE OF s',[items[0].serviceId,user.id]);
         if(!service.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Servicio no disponible.'});}serviceRow=service.rows[0];
         const details=items.map(x=>x.details&&typeof x.details==='object'&&!Array.isArray(x.details)?x.details:{});
         for(const d of details){const err=validateOrderDetails(serviceRow,d);if(err){await conn.query('ROLLBACK');return send(res,400,{error:err});}}
-        const price=Number(serviceRow.price),total=price*items.length;
+        const price=Number(serviceRow.effective_price),total=price*items.length;
         if(Number(account.rows[0].balance)<total){await conn.query('ROLLBACK');return send(res,402,{error:'Saldo insuficiente para todo el lote.',balance:Number(account.rows[0].balance),required:total});}
         for(let i=0;i<items.length;i++){
           const externalProviderId=serviceRow.provider_service_id?providerFolio(user.id,items[i].external_order_id):null;
@@ -387,6 +395,21 @@ async function route(req, res) {
     const targetId = requireRole(user,['admin']) && url.searchParams.get('userId') ? url.searchParams.get('userId') : user.id;
     const r=await pool.query('SELECT l.*,u.name AS customer_name FROM credit_ledger l JOIN users u ON u.id=l.user_id WHERE l.user_id=$1 ORDER BY l.created_at DESC LIMIT 100',[targetId]);
     return send(res,200,{entries:r.rows.map(x=>({id:x.id,userId:x.user_id,customerName:x.customer_name,amount:Number(x.amount),kind:x.kind,note:x.note,createdAt:x.created_at}))});
+  }
+  if(user.role==='admin'&&req.method==='GET'&&/^\/api\/admin\/users\/\d+\/service-prices$/.test(p)) {
+    const userId=p.split('/')[4],target=await pool.query('SELECT id,name,email,role,balance,active,created_at FROM users WHERE id=$1',[userId]);
+    if(!target.rowCount)return send(res,404,{error:'Usuario no encontrado.'});
+    const result=await pool.query('SELECT s.id,s.name,s.category,s.price AS base_price,usp.price AS custom_price,COALESCE(usp.price,s.price) AS effective_price FROM services s LEFT JOIN user_service_prices usp ON usp.service_id=s.id AND usp.user_id=$1 WHERE s.active=TRUE ORDER BY s.category,s.name',[userId]);
+    return send(res,200,{user:cleanUser(target.rows[0]),services:result.rows.map(x=>({serviceId:x.id,name:x.name,category:x.category,basePrice:Number(x.base_price),customPrice:x.custom_price==null?null:Number(x.custom_price),price:Number(x.effective_price),hasOverride:x.custom_price!=null}))});
+  }
+  if(user.role==='admin'&&req.method==='PATCH'&&/^\/api\/admin\/users\/\d+\/service-prices\/\d+$/.test(p)) {
+    const parts=p.split('/'),userId=parts[4],serviceId=parts[6],b=await body(req);
+    const target=await pool.query('SELECT id FROM users WHERE id=$1',[userId]);if(!target.rowCount)return send(res,404,{error:'Usuario no encontrado.'});
+    const service=await pool.query('SELECT id FROM services WHERE id=$1',[serviceId]);if(!service.rowCount)return send(res,404,{error:'Servicio no encontrado.'});
+    if(b.useGeneral===true){await pool.query('DELETE FROM user_service_prices WHERE user_id=$1 AND service_id=$2',[userId,serviceId]);return send(res,200,{ok:true,useGeneral:true});}
+    const price=Number(b.price);if(b.price===undefined||b.price===null||String(b.price).trim()===''||!Number.isFinite(price)||price<0||price>100000)return send(res,400,{error:'El precio personalizado debe estar entre $0 y $100,000 MXN.'});
+    await pool.query('INSERT INTO user_service_prices(user_id,service_id,price,updated_by) VALUES($1,$2,$3,$4) ON CONFLICT(user_id,service_id) DO UPDATE SET price=EXCLUDED.price,updated_by=EXCLUDED.updated_by,updated_at=NOW()',[userId,serviceId,price,user.id]);
+    return send(res,200,{ok:true,price});
   }
   if (user.role === 'admin' && req.method === 'GET' && p === '/api/admin/users') {
     const r=await pool.query('SELECT id,name,email,role,balance,active,created_at FROM users ORDER BY created_at DESC LIMIT 300'); return send(res,200,{users:r.rows.map(cleanUser)});
@@ -471,3 +494,4 @@ const server=http.createServer(async(req,res)=>{
   } catch(e) { if(e instanceof SyntaxError)return send(res,400,{error:'El cuerpo JSON no es válido.'}); console.error(e); if(!res.headersSent) send(res,e.status||500,{error:e.status?e.message:'Ocurrió un error interno.'}); else res.destroy(); }
 });
 init().then(()=>server.listen(PORT,'0.0.0.0',()=>console.log(`Portal listo en el puerto ${PORT}`))).catch(e=>{console.error('No se pudo iniciar el portal:',e);process.exit(1);});
+

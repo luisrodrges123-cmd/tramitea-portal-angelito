@@ -184,3 +184,13 @@ footer{border-color:#e6ebf1;color:#8490a3}
 .announcement-admin-copy>small{color:#98a2b3;font-size:10px}
 @media(max-width:700px){.top-actions{gap:9px}.announcement-trigger{width:36px;height:36px;border-radius:11px}.announcement-trigger svg{width:18px;height:18px}.announcement-dialog{border-radius:18px;max-height:90vh}.announcement-header{padding:19px 19px}.announcement-brand{gap:12px}.announcement-bell{width:50px;height:50px;border-radius:13px}.announcement-header h2{font-size:21px}.announcement-header p{font-size:12px}.announcement-list{padding:5px 20px}.announcement-item{padding:18px 0}.announcement-item p{font-size:13px}.announcement-ack{width:calc(100% - 40px)!important;margin:8px 20px 20px!important}.announcement-admin-card{align-items:flex-start;flex-direction:column;padding:16px}.announcement-admin-card .admin-tools{width:100%}.announcement-admin-card .admin-tools .button{flex:1}}
 @media(max-width:540px){.topbar .mobile-brand>span{display:none}.top-balance small{display:none}.top-actions{gap:7px}.top-balance{gap:5px}}
+
+/* Tarifas personalizadas por usuario */
+.user-price-note{margin-bottom:16px}
+.user-price-table{min-width:940px}
+.user-price-table th,.user-price-table td{vertical-align:middle}
+.user-price-input{width:130px;min-width:110px;padding:9px 11px;border:1px solid #dce3eb;border-radius:10px;color:#172033;font-weight:650}
+.user-price-input:focus{outline:3px solid #0a9a871a;border-color:#0a9a87}
+.user-price-table .admin-tools{flex-wrap:nowrap}
+.user-price-table .button:disabled{opacity:.5;cursor:not-allowed;transform:none;box-shadow:none}
+@media(max-width:700px){.user-price-table{min-width:900px}.user-price-input{width:118px}.user-price-table .admin-tools .button{flex:initial}}
