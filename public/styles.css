@@ -194,3 +194,16 @@ footer{border-color:#e6ebf1;color:#8490a3}
 .user-price-table .admin-tools{flex-wrap:nowrap}
 .user-price-table .button:disabled{opacity:.5;cursor:not-allowed;transform:none;box-shadow:none}
 @media(max-width:700px){.user-price-table{min-width:900px}.user-price-input{width:118px}.user-price-table .admin-tools .button{flex:initial}}
+
+/* Actividad financiera por cuenta */
+.activity-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:13px;margin:16px 0}
+.activity-stats .stat-value{font-size:21px}
+.activity-note{margin:14px 0 18px}
+.activity-table{min-width:820px}
+.activity-table th,.activity-table td{vertical-align:middle}
+.activity-amount{font-weight:700;white-space:nowrap}
+.activity-amount.positive{color:#16805f}
+.activity-amount.negative{color:#bd534c}
+@media(max-width:900px){.activity-stats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:700px){.activity-table{min-width:760px}.activity-stats .stat-value{font-size:19px}}
+

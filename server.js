@@ -396,6 +396,30 @@ async function route(req, res) {
     const r=await pool.query('SELECT l.*,u.name AS customer_name FROM credit_ledger l JOIN users u ON u.id=l.user_id WHERE l.user_id=$1 ORDER BY l.created_at DESC LIMIT 100',[targetId]);
     return send(res,200,{entries:r.rows.map(x=>({id:x.id,userId:x.user_id,customerName:x.customer_name,amount:Number(x.amount),kind:x.kind,note:x.note,createdAt:x.created_at}))});
   }
+  if(user.role==='admin'&&req.method==='GET'&&/^\/api\/admin\/users\/\d+\/activity$/.test(p)) {
+    const userId=p.split('/')[4],target=await pool.query('SELECT id,name,email,role,balance,active,created_at FROM users WHERE id=$1',[userId]);
+    if(!target.rowCount)return send(res,404,{error:'Usuario no encontrado.'});
+    const [summary,entries]=await Promise.all([
+      pool.query(`SELECT COUNT(*)::int AS movement_count,COUNT(*) FILTER (WHERE kind='debit')::int AS charge_count,
+        COALESCE(SUM(CASE WHEN kind='debit' AND amount<0 THEN -amount ELSE 0 END),0) AS charged,
+        COALESCE(SUM(CASE WHEN kind='refund' AND amount>0 THEN amount ELSE 0 END),0) AS refunded,
+        COALESCE(SUM(CASE WHEN kind='adjustment' AND amount<0 THEN -amount ELSE 0 END),0) AS deductions,
+        COALESCE(SUM(CASE WHEN kind='credit' AND amount>0 THEN amount ELSE 0 END),0) AS credited,
+        MAX(created_at) AS last_movement_at
+        FROM credit_ledger WHERE user_id=$1`,[userId]),
+      pool.query(`SELECT l.id,l.order_id,l.amount,l.kind,l.note,l.created_at,
+        o.service_name,o.status AS order_status,a.name AS actor_name
+        FROM credit_ledger l LEFT JOIN orders o ON o.id=l.order_id
+        LEFT JOIN users a ON a.id=l.actor_id
+        WHERE l.user_id=$1 ORDER BY l.created_at DESC,l.id DESC LIMIT 150`,[userId])
+    ]);
+    const totals=summary.rows[0],charged=Number(totals.charged),refunded=Number(totals.refunded);
+    return send(res,200,{
+      user:{id:target.rows[0].id,name:target.rows[0].name,email:target.rows[0].email,role:target.rows[0].role,balance:Number(target.rows[0].balance),active:target.rows[0].active,createdAt:target.rows[0].created_at},
+      totals:{movementCount:Number(totals.movement_count),chargeCount:Number(totals.charge_count),charged,refunded,netSpent:Math.max(0,charged-refunded),deductions:Number(totals.deductions),credited:Number(totals.credited),lastMovementAt:totals.last_movement_at},
+      entries:entries.rows.map(x=>({id:x.id,orderId:x.order_id,amount:Number(x.amount),kind:x.kind,note:x.note,createdAt:x.created_at,serviceName:x.service_name,orderStatus:x.order_status,actorName:x.actor_name}))
+    });
+  }
   if(user.role==='admin'&&req.method==='GET'&&/^\/api\/admin\/users\/\d+\/service-prices$/.test(p)) {
     const userId=p.split('/')[4],target=await pool.query('SELECT id,name,email,role,balance,active,created_at FROM users WHERE id=$1',[userId]);
     if(!target.rowCount)return send(res,404,{error:'Usuario no encontrado.'});
