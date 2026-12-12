@@ -15,6 +15,7 @@ const SECRET = process.env.SESSION_SECRET;
 if (!SECRET || SECRET.length < 32) throw new Error('SESSION_SECRET debe tener al menos 32 caracteres.');
 const ROLES = ['user', 'operator', 'admin'];
 const STATUSES = ['pending', 'processing', 'completed', 'failed', 'cancelled'];
+const DOCMX_PRICE_MARKUP = 6;
 
 async function init() {
   await pool.query(`
@@ -38,10 +39,14 @@ async function init() {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       PRIMARY KEY (user_id, service_id)
     );
+    CREATE TABLE IF NOT EXISTS app_migrations (
+      migration_key TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
     ALTER TABLE services ADD COLUMN IF NOT EXISTS provider_service_id TEXT;
     ALTER TABLE services ADD COLUMN IF NOT EXISTS form_fields JSONB NOT NULL DEFAULT '[]';
     ALTER TABLE services ADD COLUMN IF NOT EXISTS provider_price NUMERIC(12,2);
     ALTER TABLE services ADD COLUMN IF NOT EXISTS price_override BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE services ADD COLUMN IF NOT EXISTS price_markup NUMERIC(12,2) NOT NULL DEFAULT 0;
     UPDATE services SET provider_price=price WHERE provider_service_id IS NOT NULL AND provider_price IS NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS services_provider_service_id_idx ON services(provider_service_id) WHERE provider_service_id IS NOT NULL;
     CREATE TABLE IF NOT EXISTS orders (
@@ -83,6 +88,17 @@ async function init() {
       ('docmx-semanas-2026-11-30','Semanas subdelegación','Las semanas cotizadas de Subdelegación están saturadas. Gracias por tu comprensión.','info','DocMX',TRUE,'2026-11-30 13:43:00-07')
     ON CONFLICT (source_key) DO NOTHING;
   `);
+  const priceConn=await pool.connect();
+  try{
+    await priceConn.query('BEGIN');
+    const applied=await priceConn.query('INSERT INTO app_migrations(migration_key) VALUES($1) ON CONFLICT DO NOTHING RETURNING migration_key',['all-service-prices-plus-6-mxn-2026-12-11']);
+    if(applied.rowCount){
+      await priceConn.query('UPDATE services SET price=price+$1,price_markup=price_markup+$1',[DOCMX_PRICE_MARKUP]);
+      await priceConn.query('UPDATE user_service_prices SET price=price+$1,updated_at=NOW()',[DOCMX_PRICE_MARKUP]);
+      console.log(`Ajuste único de $${DOCMX_PRICE_MARKUP} MXN aplicado a los precios del catálogo y personalizados.`);
+    }
+    await priceConn.query('COMMIT');
+  }catch(error){await priceConn.query('ROLLBACK');throw error;}finally{priceConn.release();}
   if (process.env.ADMIN_EMAIL && process.env.ADMIN_PASSWORD) {
     if (process.env.ADMIN_PASSWORD.length < 14) throw new Error('ADMIN_PASSWORD debe tener al menos 14 caracteres.');
     const email = process.env.ADMIN_EMAIL.trim().toLowerCase();
@@ -348,12 +364,12 @@ async function route(req, res) {
     try{await conn.query('BEGIN');for(const item of list){const providerId=String(item.service_id??item.id??'').trim(),name=String(item.name??item.title??'').trim(),category=String(item.category??item.group??'Otros').trim().slice(0,80),description=String(item.description??item.description_text??'Servicio disponible en el catálogo DocMX.').trim().slice(0,500),price=Number(item.price??item.price_mxn),currency=String(item.currency??'MXN').toUpperCase(),eta=String(item.estimated_time??item.eta??'Por confirmar').trim().slice(0,80),providedFields=normalizeProviderFields(providerFieldsOf(item)),fields=providedFields.length?providedFields:fallbackDocmxFields(providerId);
       if(!validText(providerId,140)||!validText(name,140)||currency!=='MXN'||!Number.isFinite(price)||price<0||price>100000){skipped++;continue;}
       if(fields.length)totalFields+=fields.length;else if(Object.hasOwn(DOCMX_FORM_FIELDS,providerId.toLowerCase()))noFormDataServices.push({service_id:providerId,name});else{withoutFields++;withoutFieldServices.push({service_id:providerId,name});}
-      await conn.query(`INSERT INTO services(name,category,description,price,provider_price,eta,provider_service_id,form_fields,active) VALUES($1,$2,$3,$4,$4,$5,$6,$7::jsonb,TRUE) ON CONFLICT (provider_service_id) WHERE provider_service_id IS NOT NULL DO UPDATE SET name=EXCLUDED.name,category=EXCLUDED.category,description=EXCLUDED.description,price=CASE WHEN services.price_override THEN services.price ELSE EXCLUDED.price END,provider_price=EXCLUDED.provider_price,eta=EXCLUDED.eta,form_fields=CASE WHEN jsonb_array_length(EXCLUDED.form_fields)>0 OR $8::boolean THEN EXCLUDED.form_fields ELSE services.form_fields END,active=TRUE`,[name,category||'Otros',description||'Servicio disponible en el catálogo DocMX.',price,eta||'Por confirmar',providerId,JSON.stringify(fields),Object.hasOwn(DOCMX_FORM_FIELDS,providerId.toLowerCase())&&DOCMX_FORM_FIELDS[providerId.toLowerCase()].length===0]);synced++;
+      await conn.query(`INSERT INTO services(name,category,description,price,provider_price,price_markup,eta,provider_service_id,form_fields,active) VALUES($1,$2,$3,$4+$9,$4,$9,$5,$6,$7::jsonb,TRUE) ON CONFLICT (provider_service_id) WHERE provider_service_id IS NOT NULL DO UPDATE SET name=EXCLUDED.name,category=EXCLUDED.category,description=EXCLUDED.description,price=CASE WHEN services.price_override THEN services.price ELSE EXCLUDED.provider_price+services.price_markup END,provider_price=EXCLUDED.provider_price,eta=EXCLUDED.eta,form_fields=CASE WHEN jsonb_array_length(EXCLUDED.form_fields)>0 OR $8::boolean THEN EXCLUDED.form_fields ELSE services.form_fields END,active=TRUE`,[name,category||'Otros',description||'Servicio disponible en el catálogo DocMX.',price,eta||'Por confirmar',providerId,JSON.stringify(fields),Object.hasOwn(DOCMX_FORM_FIELDS,providerId.toLowerCase())&&DOCMX_FORM_FIELDS[providerId.toLowerCase()].length===0,DOCMX_PRICE_MARKUP]);synced++;
     }const providerIds=list.map(item=>String(item.service_id??item.id??'').trim()).filter(Boolean);if(providerIds.length)await conn.query('UPDATE services SET active=FALSE WHERE provider_service_id IS NOT NULL AND NOT (provider_service_id=ANY($1::text[]))',[providerIds]);await conn.query('COMMIT');return send(res,200,{ok:true,synced,skipped,total:list.length,totalFields,withoutFields,withoutFieldServices,noFormDataServices});}catch(err){await conn.query('ROLLBACK');throw err;}finally{conn.release();}
   }
   if (req.method === 'GET' && p === '/api/services') {
-    const r = await pool.query('SELECT s.id,s.name,s.category,s.description,s.price AS base_price,COALESCE(usp.price,s.price) AS effective_price,s.provider_price,s.price_override,s.eta,s.provider_service_id,s.form_fields FROM services s LEFT JOIN user_service_prices usp ON usp.service_id=s.id AND usp.user_id=$1 WHERE s.active=TRUE ORDER BY s.category,s.name',[user.id]);
-    return send(res, 200, { services: r.rows.map(x => ({ id:x.id,name:x.name,category:x.category,description:x.description,price:Number(x.effective_price),eta:x.eta,provider_service_id:x.provider_service_id,form_fields:x.form_fields,no_form_data_required:Boolean(x.provider_service_id&&Object.hasOwn(DOCMX_FORM_FIELDS,String(x.provider_service_id).toLowerCase())&&DOCMX_FORM_FIELDS[String(x.provider_service_id).toLowerCase()].length===0),...(user.role==='admin'?{basePrice:Number(x.base_price),providerPrice:x.provider_price==null?null:Number(x.provider_price),priceOverride:x.price_override}: {}) })) });
+    const r = await pool.query('SELECT s.id,s.name,s.category,s.description,s.price AS base_price,COALESCE(usp.price,s.price) AS effective_price,s.provider_price,s.price_override,s.price_markup,s.eta,s.provider_service_id,s.form_fields FROM services s LEFT JOIN user_service_prices usp ON usp.service_id=s.id AND usp.user_id=$1 WHERE s.active=TRUE ORDER BY s.category,s.name',[user.id]);
+    return send(res, 200, { services: r.rows.map(x => ({ id:x.id,name:x.name,category:x.category,description:x.description,price:Number(x.effective_price),eta:x.eta,provider_service_id:x.provider_service_id,form_fields:x.form_fields,no_form_data_required:Boolean(x.provider_service_id&&Object.hasOwn(DOCMX_FORM_FIELDS,String(x.provider_service_id).toLowerCase())&&DOCMX_FORM_FIELDS[String(x.provider_service_id).toLowerCase()].length===0),...(user.role==='admin'?{basePrice:Number(x.base_price),providerPrice:x.provider_price==null?null:Number(x.provider_price),providerSalePrice:x.provider_price==null?null:Number(x.provider_price)+Number(x.price_markup||0),priceOverride:x.price_override}: {}) })) });
   }
   if (req.method === 'GET' && p === '/api/orders') {
     const admin = requireRole(user, ['admin','operator']);
@@ -547,7 +563,7 @@ async function route(req, res) {
       services.push({providerServiceId:providerServiceId||null,name,category,description,eta,price,fields});
     }
     const conn=await pool.connect();let imported=0,updated=0,skipped=0;
-    try{await conn.query('BEGIN');for(const s of services){if(s.providerServiceId){const existing=await conn.query('SELECT id FROM services WHERE provider_service_id=$1 LIMIT 1',[s.providerServiceId]);if(existing.rowCount){await conn.query(`UPDATE services SET name=$1,category=$2,description=$3,price=CASE WHEN price_override THEN price ELSE $4 END,provider_price=$4,eta=$5,form_fields=CASE WHEN jsonb_array_length($6::jsonb)>0 THEN $6::jsonb ELSE form_fields END,active=TRUE WHERE id=$7`,[s.name,s.category,s.description,s.price,s.eta,JSON.stringify(s.fields),existing.rows[0].id]);updated++;continue}}else{const duplicate=await conn.query('SELECT id FROM services WHERE provider_service_id IS NULL AND LOWER(name)=LOWER($1) AND LOWER(category)=LOWER($2) LIMIT 1',[s.name,s.category]);if(duplicate.rowCount){skipped++;continue}}await conn.query('INSERT INTO services(name,category,description,price,provider_price,eta,provider_service_id,form_fields) VALUES($1,$2,$3,$4,CASE WHEN $6::text IS NULL THEN NULL ELSE $4 END,$5,$6,$7::jsonb)',[s.name,s.category,s.description,s.price,s.eta,s.providerServiceId,JSON.stringify(s.fields)]);imported++;}await conn.query('COMMIT');return send(res,201,{ok:true,imported,updated,skipped,withoutFields:services.filter(s=>!s.fields.length).length});}catch(e){await conn.query('ROLLBACK');throw e;}finally{conn.release();}
+    try{await conn.query('BEGIN');for(const s of services){if(s.providerServiceId){const existing=await conn.query('SELECT id FROM services WHERE provider_service_id=$1 LIMIT 1',[s.providerServiceId]);if(existing.rowCount){await conn.query(`UPDATE services SET name=$1,category=$2,description=$3,price=CASE WHEN price_override THEN price ELSE $4+price_markup END,provider_price=$4,eta=$5,form_fields=CASE WHEN jsonb_array_length($6::jsonb)>0 THEN $6::jsonb ELSE form_fields END,active=TRUE WHERE id=$7`,[s.name,s.category,s.description,s.price,s.eta,JSON.stringify(s.fields),existing.rows[0].id]);updated++;continue}}else{const duplicate=await conn.query('SELECT id FROM services WHERE provider_service_id IS NULL AND LOWER(name)=LOWER($1) AND LOWER(category)=LOWER($2) LIMIT 1',[s.name,s.category]);if(duplicate.rowCount){skipped++;continue}}await conn.query('INSERT INTO services(name,category,description,price,provider_price,price_markup,eta,provider_service_id,form_fields) VALUES($1,$2,$3,CASE WHEN $6::text IS NULL THEN $4 ELSE $4+$8 END,CASE WHEN $6::text IS NULL THEN NULL ELSE $4 END,CASE WHEN $6::text IS NULL THEN 0 ELSE $8 END,$5,$6,$7::jsonb)',[s.name,s.category,s.description,s.price,s.eta,s.providerServiceId,JSON.stringify(s.fields),DOCMX_PRICE_MARKUP]);imported++;}await conn.query('COMMIT');return send(res,201,{ok:true,imported,updated,skipped,withoutFields:services.filter(s=>!s.fields.length).length});}catch(e){await conn.query('ROLLBACK');throw e;}finally{conn.release();}
   }
   if (user.role === 'admin' && req.method === 'POST' && p === '/api/admin/services') {
     const b=await body(req); if(!validText(b.name,140)||!validText(b.category,80)||!Number.isFinite(Number(b.price))||Number(b.price)<0) return send(res,400,{error:'Completa nombre, categoría y precio válido.'});
@@ -557,7 +573,7 @@ async function route(req, res) {
   if (user.role === 'admin' && req.method === 'PATCH' && /^\/api\/admin\/services\/\d+$/.test(p)) {
     const id=p.split('/').pop(),b=await body(req),hasPrice=Object.hasOwn(b,'price'),useProviderPrice=b.useProviderPrice===true;
     if(hasPrice&&(!Number.isFinite(Number(b.price))||Number(b.price)<0||Number(b.price)>100000))return send(res,400,{error:'El precio debe estar entre $0 y $100,000 MXN.'});
-    if(useProviderPrice&&!hasPrice){const r=await pool.query('UPDATE services SET price=provider_price,price_override=FALSE,active=COALESCE($1,active) WHERE id=$2 AND provider_price IS NOT NULL RETURNING id,price',[typeof b.active==='boolean'?b.active:null,id]);return r.rowCount?send(res,200,{ok:true,service:r.rows[0]}):send(res,404,{error:'No se encontró un precio DocMX para este servicio.'});}
+    if(useProviderPrice&&!hasPrice){const r=await pool.query('UPDATE services SET price=provider_price+price_markup,price_override=FALSE,active=COALESCE($1,active) WHERE id=$2 AND provider_price IS NOT NULL RETURNING id,price',[typeof b.active==='boolean'?b.active:null,id]);return r.rowCount?send(res,200,{ok:true,service:r.rows[0]}):send(res,404,{error:'No se encontró un precio DocMX para este servicio.'});}
     if(hasPrice){const r=await pool.query('UPDATE services SET price=$1,price_override=(provider_service_id IS NOT NULL),active=COALESCE($2,active) WHERE id=$3 RETURNING id,price,price_override',[Number(b.price),typeof b.active==='boolean'?b.active:null,id]);return r.rowCount?send(res,200,{ok:true,service:r.rows[0]}):send(res,404,{error:'Servicio no encontrado.'});}
     if(typeof b.active==='boolean'){const r=await pool.query('UPDATE services SET active=$1 WHERE id=$2 RETURNING id',[b.active,id]);return r.rowCount?send(res,200,{ok:true}):send(res,404,{error:'Servicio no encontrado.'});}
     return send(res,400,{error:'No hay cambios para guardar.'});
