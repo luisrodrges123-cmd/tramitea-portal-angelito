@@ -438,7 +438,7 @@ async function route(req, res) {
   if(req.method==='POST'&&p==='/api/stripe/checkout'){
     if(!stripe||!process.env.STRIPE_WEBHOOK_SECRET)return send(res,503,{error:'Las recargas todavía no están configuradas.'});
     const b=await body(req),amount=Number(b.amount),amountCents=Math.round(amount*100);
-    if(!Number.isFinite(amount)||amountCents<5000||amountCents>2000000||Math.abs(amount*100-amountCents)>0.000001)return send(res,400,{error:'Elige una recarga entre $50.00 y $20,000.00 MXN.'});
+    if(!Number.isFinite(amount)||amountCents<20000||amountCents>250000||Math.abs(amount*100-amountCents)>0.000001)return send(res,400,{error:'Elige una recarga entre $200.00 y $2,500.00 MXN.'});
     const requestKey=String(req.headers['idempotency-key']||'');
     if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestKey))return send(res,400,{error:'No se recibió una clave de intento de pago válida.'});
     let appBase;try{appBase=new URL(process.env.PUBLIC_APP_URL||(process.env.NODE_ENV==='production'?'https://portal-tramites-zpax.onrender.com':`http://localhost:${PORT}`));if(process.env.NODE_ENV==='production'&&appBase.protocol!=='https:')throw new Error('HTTPS requerido.')}catch{return send(res,503,{error:'Configura la URL pública del portal para habilitar recargas.'})}

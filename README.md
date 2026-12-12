@@ -16,7 +16,7 @@ Portal web de solicitudes con registro, roles (`user`, `operator`, `admin`), cr�
 
 - Configura `STRIPE_SECRET_KEY` y `STRIPE_WEBHOOK_SECRET` en **Render → servicio web → Environment**. `PUBLIC_APP_URL` ya apunta al dominio de producción.
 - En Stripe, crea un endpoint webhook `https://portal-tramites-zpax.onrender.com/api/webhooks/stripe` y escucha `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed` y `checkout.session.expired`. Copia el secreto de firma del endpoint a `STRIPE_WEBHOOK_SECRET`.
-- Las cuentas pueden recargar entre $50 y $20,000 MXN desde **Créditos**. El portal agrega saldo solo después de confirmar el pago con el webhook firmado; cada sesión y evento se procesa de forma idempotente.
+- Las cuentas pueden recargar entre $200 y $2,500 MXN desde **Créditos**. El portal agrega saldo solo después de confirmar el pago con el webhook firmado; cada sesión y evento se procesa de forma idempotente.
 - No pongas claves de Stripe en Git ni las compartas en el chat. No se acredita el pago solo por volver a la página de éxito.
 
 ## Integración DocMX
