@@ -12,6 +12,13 @@ Portal web de solicitudes con registro, roles (`user`, `operator`, `admin`), cr�
 
 `render.yaml` declara la API key y el secreto como variables `sync: false`. En un Blueprint ya existente, completa sus valores en **Render → servicio web → Environment** y vuelve a desplegar. Nunca pegues credenciales en el repositorio, el frontend o capturas públicas.
 
+## Recargas con Stripe
+
+- Configura `STRIPE_SECRET_KEY` y `STRIPE_WEBHOOK_SECRET` en **Render → servicio web → Environment**. `PUBLIC_APP_URL` ya apunta al dominio de producción.
+- En Stripe, crea un endpoint webhook `https://portal-tramites-zpax.onrender.com/api/webhooks/stripe` y escucha `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed` y `checkout.session.expired`. Copia el secreto de firma del endpoint a `STRIPE_WEBHOOK_SECRET`.
+- Las cuentas pueden recargar entre $50 y $20,000 MXN desde **Créditos**. El portal agrega saldo solo después de confirmar el pago con el webhook firmado; cada sesión y evento se procesa de forma idempotente.
+- No pongas claves de Stripe en Git ni las compartas en el chat. No se acredita el pago solo por volver a la página de éxito.
+
 ## Integración DocMX
 
 - El servidor llama `GET /api/b2b/services` y `GET /api/b2b/balance` con `X-API-Key`. La sincronización actualiza nombre, categoría, precio MXN, tiempo, ID del proveedor y campos del formulario. Los servicios de DocMX que ya no aparecen se desactivan en el portal.
@@ -31,7 +38,7 @@ Portal web de solicitudes con registro, roles (`user`, `operator`, `admin`), cr�
 
 - El administrador administra usuarios, roles, catálogo y créditos. También puede asignar un precio por servicio para cada usuario; sin ajuste se aplica el precio general. Los operadores pueden revisar solicitudes del portal.
 - En **Usuarios y roles**, el administrador puede revisar el saldo, gasto neto e historial de movimientos de cada cuenta.
-- El registro crea cuentas `user` con saldo inicial cero. No hay pasarela de pago; los créditos se asignan manualmente.
+- El registro crea cuentas `user` con saldo inicial cero. Los créditos pueden asignarse manualmente o recargarse desde **Créditos** mediante Stripe.
 - Los formularios informan que los datos se guardan en el historial y limitan su acceso según los roles. Configura una política de privacidad y concede acceso solo a las cuentas operativas necesarias.
 
 ## Desarrollo local

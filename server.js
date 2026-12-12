@@ -6,10 +6,12 @@ const dns = require('node:dns');
 const net = require('node:net');
 const { promisify } = require('node:util');
 const { Pool } = require('pg');
+const Stripe = require('stripe');
 
 dns.setDefaultResultOrder('ipv4first');
 const scrypt = promisify(crypto.scrypt);
 const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : undefined, max: 10 });
+const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
 const PORT = Number(process.env.PORT || 3000);
 const SECRET = process.env.SESSION_SECRET;
 if (!SECRET || SECRET.length < 32) throw new Error('SESSION_SECRET debe tener al menos 32 caracteres.');
@@ -61,6 +63,17 @@ async function init() {
       id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), order_id BIGINT REFERENCES orders(id),
       amount NUMERIC(12,2) NOT NULL, kind TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', actor_id BIGINT REFERENCES users(id),
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS balance_topups (
+      id UUID PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), amount_cents INTEGER NOT NULL CHECK (amount_cents BETWEEN 5000 AND 2000000),
+      currency TEXT NOT NULL DEFAULT 'mxn' CHECK (currency='mxn'), status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed','expired')),
+      request_key TEXT, stripe_session_id TEXT UNIQUE, stripe_payment_intent_id TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), paid_at TIMESTAMPTZ
+    );
+    ALTER TABLE balance_topups ADD COLUMN IF NOT EXISTS request_key TEXT;
+    CREATE UNIQUE INDEX IF NOT EXISTS balance_topups_user_request_key_idx ON balance_topups(user_id,request_key) WHERE request_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS balance_topups_user_created_idx ON balance_topups(user_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+      event_id TEXT PRIMARY KEY, event_type TEXT NOT NULL, received_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     ALTER TABLE orders ADD COLUMN IF NOT EXISTS external_order_id TEXT;
     ALTER TABLE orders ADD COLUMN IF NOT EXISTS provider_order_id TEXT;
@@ -295,6 +308,36 @@ async function resumePendingDocmxOrders(){
   pending.rows.forEach((row,index)=>scheduleDocmxOrder(row.id,Math.min(index*10,5000)));
 }
 
+async function handleStripeWebhook(req,res){
+  if(!stripe||!process.env.STRIPE_WEBHOOK_SECRET)return send(res,503,{error:'Los pagos aún no están configurados.'});
+  let raw;try{raw=await rawBody(req)}catch(err){return send(res,413,{error:err.message})}
+  let event;try{event=stripe.webhooks.constructEvent(raw,req.headers['stripe-signature'],process.env.STRIPE_WEBHOOK_SECRET)}catch{return send(res,400,{error:'Firma de pago no válida.'})}
+  const supported=['checkout.session.completed','checkout.session.async_payment_succeeded','checkout.session.async_payment_failed','checkout.session.expired'];
+  if(!supported.includes(event.type))return send(res,200,{ok:true,ignored:true});
+  const session=event.data?.object,topupId=String(session?.metadata?.topup_id||''),userId=String(session?.metadata?.user_id||'');
+  if(!topupId)return send(res,200,{ok:true,ignored:true});
+  if(!userId)return send(res,400,{error:'La sesión de pago no tiene una referencia válida.'});
+  const conn=await pool.connect();
+  try{
+    await conn.query('BEGIN');
+    const received=await conn.query('INSERT INTO stripe_webhook_events(event_id,event_type) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING event_id',[event.id,event.type]);
+    if(!received.rowCount){await conn.query('COMMIT');return send(res,200,{ok:true,duplicate:true})}
+    const found=await conn.query('SELECT * FROM balance_topups WHERE id=$1 AND user_id=$2 FOR UPDATE',[topupId,userId]);
+    if(!found.rowCount){await conn.query('COMMIT');return send(res,200,{ok:true,ignored:true})}
+    const topup=found.rows[0],paymentIntent=typeof session.payment_intent==='string'?session.payment_intent:session.payment_intent?.id||null;
+    if(session.mode!=='payment'||session.currency!=='mxn'||Number(session.amount_total)!==Number(topup.amount_cents)||String(topup.user_id)!==userId||(topup.stripe_session_id&&topup.stripe_session_id!==session.id))throw Object.assign(new Error('Los datos del pago no coinciden con la recarga.'),{status:400});
+    await conn.query('UPDATE balance_topups SET stripe_session_id=COALESCE(stripe_session_id,$1),stripe_payment_intent_id=COALESCE($2,stripe_payment_intent_id) WHERE id=$3',[session.id,paymentIntent,topup.id]);
+    if(event.type==='checkout.session.async_payment_failed')await conn.query("UPDATE balance_topups SET status='failed' WHERE id=$1 AND status='pending'",[topup.id]);
+    else if(event.type==='checkout.session.expired')await conn.query("UPDATE balance_topups SET status='expired' WHERE id=$1 AND status='pending'",[topup.id]);
+    else if(session.payment_status==='paid'&&topup.status==='pending'){
+      await conn.query('UPDATE users SET balance=balance+$1 WHERE id=$2',[Number(topup.amount_cents)/100,topup.user_id]);
+      await conn.query("INSERT INTO credit_ledger(user_id,amount,kind,note) VALUES($1,$2,'credit',$3)",[topup.user_id,Number(topup.amount_cents)/100,'Recarga con Stripe']);
+      await conn.query("UPDATE balance_topups SET status='paid',paid_at=NOW() WHERE id=$1",[topup.id]);
+    }
+    await conn.query('COMMIT');return send(res,200,{ok:true});
+  }catch(err){await conn.query('ROLLBACK').catch(()=>{});console.error('Stripe webhook processing failed',{eventId:event.id,code:err.code||'unknown'});return send(res,err.status||500,{error:err.status?err.message:'No se pudo registrar el pago.'})}finally{conn.release()}
+}
+
 async function route(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const p = url.pathname;
@@ -306,6 +349,7 @@ async function route(req, res) {
     const mime = staticTypes[file];
     if (mime) { res.writeHead(200, { 'content-type': mime, 'cache-control': file === 'logo.jpeg' ? 'public, max-age=86400' : 'no-cache' }); return res.end(require('node:fs').readFileSync(path.join(__dirname, 'public', file))); }
   }
+  if(req.method==='POST'&&p==='/api/webhooks/stripe')return handleStripeWebhook(req,res);
   if(req.method==='POST'&&['/api/webhooks/docmx','/api/webhooks/provider'].includes(p)){
     if(!process.env.DOCMX_WEBHOOK_SECRET)return send(res,503,{error:'DOCMX_WEBHOOK_SECRET no está configurado.'});
     let raw;try{raw=await rawBody(req)}catch(err){return send(res,413,{error:err.message})}
@@ -386,6 +430,28 @@ async function route(req, res) {
       ? await pool.query('SELECT o.*,u.name AS customer_name FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC LIMIT 200')
       : await pool.query('SELECT * FROM orders WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100', [user.id]);
     return send(res, 200, { orders: r.rows.map(publicOrder) });
+  }
+  if(req.method==='GET'&&p==='/api/topups'){
+    const result=await pool.query('SELECT id,amount_cents,status,created_at,paid_at FROM balance_topups WHERE user_id=$1 ORDER BY created_at DESC LIMIT 20',[user.id]);
+    return send(res,200,{topups:result.rows.map(x=>({id:x.id,amount:Number(x.amount_cents)/100,status:x.status,createdAt:x.created_at,paidAt:x.paid_at}))});
+  }
+  if(req.method==='POST'&&p==='/api/stripe/checkout'){
+    if(!stripe||!process.env.STRIPE_WEBHOOK_SECRET)return send(res,503,{error:'Las recargas todavía no están configuradas.'});
+    const b=await body(req),amount=Number(b.amount),amountCents=Math.round(amount*100);
+    if(!Number.isFinite(amount)||amountCents<5000||amountCents>2000000||Math.abs(amount*100-amountCents)>0.000001)return send(res,400,{error:'Elige una recarga entre $50.00 y $20,000.00 MXN.'});
+    const requestKey=String(req.headers['idempotency-key']||'');
+    if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestKey))return send(res,400,{error:'No se recibió una clave de intento de pago válida.'});
+    let appBase;try{appBase=new URL(process.env.PUBLIC_APP_URL||(process.env.NODE_ENV==='production'?'https://portal-tramites-zpax.onrender.com':`http://localhost:${PORT}`));if(process.env.NODE_ENV==='production'&&appBase.protocol!=='https:')throw new Error('HTTPS requerido.')}catch{return send(res,503,{error:'Configura la URL pública del portal para habilitar recargas.'})}
+    const created=await pool.query(`INSERT INTO balance_topups(id,user_id,amount_cents,request_key) VALUES($1,$2,$3,$4) ON CONFLICT (user_id,request_key) WHERE request_key IS NOT NULL DO NOTHING RETURNING *`,[crypto.randomUUID(),user.id,amountCents,requestKey]);
+    let topup=created.rows[0];
+    if(!topup){const existing=await pool.query('SELECT * FROM balance_topups WHERE user_id=$1 AND request_key=$2',[user.id,requestKey]);topup=existing.rows[0];if(!topup)return send(res,409,{error:'No se pudo recuperar este intento de recarga.'});if(Number(topup.amount_cents)!==amountCents)return send(res,409,{error:'Esta clave ya se usó para otra cantidad. Inicia un nuevo intento.'});if(topup.status==='paid')return send(res,409,{error:'Esta recarga ya fue pagada y acreditada.'});if(topup.stripe_session_id){try{const oldSession=await stripe.checkout.sessions.retrieve(topup.stripe_session_id);if(oldSession.status==='open'&&oldSession.url)return send(res,200,{url:oldSession.url,topupId:topup.id,amount:amountCents/100});if(oldSession.status==='expired')await pool.query("UPDATE balance_topups SET status='expired' WHERE id=$1 AND status='pending'",[topup.id]);return send(res,409,{error:'Este intento ya terminó o venció. Inicia una nueva recarga.'})}catch(err){console.error('Stripe Checkout session lookup failed',{type:err.type||'unknown',code:err.code||'unknown'});return send(res,502,{error:'No se pudo recuperar el intento de pago. Inténtalo de nuevo.'})}}}
+    const topupId=topup.id;
+    try{
+      const metadata={topup_id:topupId,user_id:String(user.id)},checkout=await stripe.checkout.sessions.create({mode:'payment',client_reference_id:String(user.id),line_items:[{price_data:{currency:'mxn',unit_amount:amountCents,product_data:{name:'Recarga de saldo',description:'Créditos para usar en Trámites Angelito'}},quantity:1}],metadata,payment_intent_data:{metadata},success_url:`${appBase.origin}/?recarga=ok&topup_id=${encodeURIComponent(topupId)}`,cancel_url:`${appBase.origin}/?recarga=cancelada&topup_id=${encodeURIComponent(topupId)}`},{idempotencyKey:`balance-topup-${topupId}`});
+      if(!checkout.url)throw new Error('Stripe no devolvió la dirección de pago.');
+      await pool.query("UPDATE balance_topups SET stripe_session_id=$1,status=CASE WHEN status='failed' THEN 'pending' ELSE status END WHERE id=$2",[checkout.id,topupId]);
+      return send(res,201,{url:checkout.url,topupId,amount:amountCents/100});
+    }catch(err){await pool.query("UPDATE balance_topups SET status='failed' WHERE id=$1 AND status='pending' AND stripe_session_id IS NULL",[topupId]).catch(()=>{});console.error('Stripe Checkout session creation failed',{type:err.type||'unknown',code:err.code||'unknown'});return send(res,502,{error:'No se pudo iniciar el pago. Inténtalo de nuevo.'})}
   }
   if(req.method==='GET'&&/^\/api\/orders\/\d+\/documents\/\d+\/download$/.test(p)){
     const [,orderId,indexText]=p.match(/^\/api\/orders\/(\d+)\/documents\/(\d+)\/download$/),manager=requireRole(user,['admin','operator']);
