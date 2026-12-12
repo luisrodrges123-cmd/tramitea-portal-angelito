@@ -67,9 +67,17 @@ async function init() {
     CREATE TABLE IF NOT EXISTS balance_topups (
       id UUID PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), amount_cents INTEGER NOT NULL CHECK (amount_cents BETWEEN 5000 AND 2000000),
       currency TEXT NOT NULL DEFAULT 'mxn' CHECK (currency='mxn'), status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed','expired')),
-      request_key TEXT, stripe_session_id TEXT UNIQUE, stripe_payment_intent_id TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), paid_at TIMESTAMPTZ
+      request_key TEXT, payment_provider TEXT NOT NULL DEFAULT 'stripe' CHECK (payment_provider IN ('stripe','mercadopago')),
+      stripe_session_id TEXT UNIQUE, stripe_payment_intent_id TEXT, mercadopago_preference_id TEXT UNIQUE, mercadopago_payment_id TEXT UNIQUE,
+      checkout_url TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), paid_at TIMESTAMPTZ
     );
     ALTER TABLE balance_topups ADD COLUMN IF NOT EXISTS request_key TEXT;
+    ALTER TABLE balance_topups ADD COLUMN IF NOT EXISTS payment_provider TEXT NOT NULL DEFAULT 'stripe';
+    ALTER TABLE balance_topups ADD COLUMN IF NOT EXISTS mercadopago_preference_id TEXT;
+    ALTER TABLE balance_topups ADD COLUMN IF NOT EXISTS mercadopago_payment_id TEXT;
+    ALTER TABLE balance_topups ADD COLUMN IF NOT EXISTS checkout_url TEXT;
+    CREATE UNIQUE INDEX IF NOT EXISTS balance_topups_mp_preference_idx ON balance_topups(mercadopago_preference_id) WHERE mercadopago_preference_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS balance_topups_mp_payment_idx ON balance_topups(mercadopago_payment_id) WHERE mercadopago_payment_id IS NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS balance_topups_user_request_key_idx ON balance_topups(user_id,request_key) WHERE request_key IS NOT NULL;
     CREATE INDEX IF NOT EXISTS balance_topups_user_created_idx ON balance_topups(user_id, created_at DESC);
     CREATE TABLE IF NOT EXISTS stripe_webhook_events (
@@ -322,7 +330,7 @@ async function handleStripeWebhook(req,res){
     await conn.query('BEGIN');
     const received=await conn.query('INSERT INTO stripe_webhook_events(event_id,event_type) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING event_id',[event.id,event.type]);
     if(!received.rowCount){await conn.query('COMMIT');return send(res,200,{ok:true,duplicate:true})}
-    const found=await conn.query('SELECT * FROM balance_topups WHERE id=$1 AND user_id=$2 FOR UPDATE',[topupId,userId]);
+    const found=await conn.query("SELECT * FROM balance_topups WHERE id=$1 AND user_id=$2 AND payment_provider='stripe' FOR UPDATE",[topupId,userId]);
     if(!found.rowCount){await conn.query('COMMIT');return send(res,200,{ok:true,ignored:true})}
     const topup=found.rows[0],paymentIntent=typeof session.payment_intent==='string'?session.payment_intent:session.payment_intent?.id||null;
     if(session.mode!=='payment'||session.currency!=='mxn'||Number(session.amount_total)!==Number(topup.amount_cents)||String(topup.user_id)!==userId||(topup.stripe_session_id&&topup.stripe_session_id!==session.id))throw Object.assign(new Error('Los datos del pago no coinciden con la recarga.'),{status:400});
@@ -338,6 +346,51 @@ async function handleStripeWebhook(req,res){
   }catch(err){await conn.query('ROLLBACK').catch(()=>{});console.error('Stripe webhook processing failed',{eventId:event.id,code:err.code||'unknown'});return send(res,err.status||500,{error:err.status?err.message:'No se pudo registrar el pago.'})}finally{conn.release()}
 }
 
+function verifyMercadoPagoSignature(signature,requestId,dataId,secret){
+  if(!signature||!requestId||!dataId||!secret)return false;
+  const parts=String(signature).split(',').map(part=>part.trim().split('='));
+  const timestamp=parts.find(([key])=>key==='ts')?.[1],received=parts.filter(([key])=>key==='v1').map(([,value])=>value);
+  if(!timestamp||!received.length||received.some(value=>!/^[0-9a-f]{64}$/i.test(value)))return false;
+  let seconds=Number(timestamp);if(seconds>1e12)seconds/=1000;
+  if(!Number.isFinite(seconds)||Math.abs(Date.now()/1000-seconds)>300)return false;
+  const manifest=`id:${String(dataId).toLowerCase()};request-id:${requestId};ts:${timestamp};`;
+  const expected=crypto.createHmac('sha256',secret).update(manifest).digest();
+  return received.some(value=>{const actual=Buffer.from(value,'hex');return actual.length===expected.length&&crypto.timingSafeEqual(actual,expected)});
+}
+
+async function handleMercadoPagoWebhook(req,res,url){
+  if(!process.env.MERCADOPAGO_ACCESS_TOKEN||!process.env.MERCADOPAGO_WEBHOOK_SECRET)return send(res,503,{error:'Mercado Pago todavía no está configurado.'});
+  let raw;try{raw=await rawBody(req)}catch(err){return send(res,413,{error:err.message})}
+  let event;try{event=JSON.parse(raw.toString('utf8'))}catch{return send(res,400,{error:'Cuerpo JSON inválido.'})}
+  const topic=String(event.type||url.searchParams.get('type')||url.searchParams.get('topic')||'').toLowerCase();
+  if(topic!=='payment')return send(res,200,{ok:true,ignored:true});
+  const dataId=String(url.searchParams.get('data.id')||'');
+  if(!verifyMercadoPagoSignature(req.headers['x-signature'],req.headers['x-request-id'],dataId,process.env.MERCADOPAGO_WEBHOOK_SECRET))return send(res,401,{error:'Firma de Mercado Pago no válida.'});
+  let paymentResponse,payment;
+  try{
+    paymentResponse=await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(dataId)}`,{headers:{authorization:`Bearer ${process.env.MERCADOPAGO_ACCESS_TOKEN}`,accept:'application/json'},signal:AbortSignal.timeout(15000)});
+    payment=await paymentResponse.json().catch(()=>({}));
+    if(!paymentResponse.ok)throw Object.assign(new Error('No se pudo consultar el pago.'),{status:paymentResponse.status});
+  }catch(err){console.error('Mercado Pago payment lookup failed',{status:err.status||0,code:err.code||'unknown'});return send(res,502,{error:'No se pudo confirmar el pago con Mercado Pago.'})}
+  if(String(payment.id)!==dataId||payment.status!=='approved')return send(res,200,{ok:true,ignored:true});
+  const topupId=String(payment.external_reference||'');
+  if(!topupId)return send(res,200,{ok:true,ignored:true});
+  const conn=await pool.connect();
+  try{
+    await conn.query('BEGIN');
+    const found=await conn.query("SELECT * FROM balance_topups WHERE id=$1 AND payment_provider='mercadopago' FOR UPDATE",[topupId]);
+    if(!found.rowCount){await conn.query('COMMIT');return send(res,200,{ok:true,ignored:true})}
+    const topup=found.rows[0],paidCents=Math.round(Number(payment.transaction_amount)*100);
+    if(payment.currency_id!=='MXN'||paidCents!==Number(topup.amount_cents)||(topup.mercadopago_preference_id&&String(payment.preference_id)!==topup.mercadopago_preference_id)){await conn.query('COMMIT');console.warn('Mercado Pago payment did not match its top-up',{topupId,paymentId:dataId});return send(res,200,{ok:true,ignored:true})}
+    if(topup.status==='pending'){
+      await conn.query('UPDATE users SET balance=balance+$1 WHERE id=$2',[paidCents/100,topup.user_id]);
+      await conn.query("INSERT INTO credit_ledger(user_id,amount,kind,note) VALUES($1,$2,'credit',$3)",[topup.user_id,paidCents/100,'Recarga con Mercado Pago']);
+      await conn.query("UPDATE balance_topups SET status='paid',mercadopago_payment_id=$1,paid_at=NOW() WHERE id=$2 AND status='pending'",[dataId,topup.id]);
+    }
+    await conn.query('COMMIT');return send(res,200,{ok:true});
+  }catch(err){await conn.query('ROLLBACK').catch(()=>{});console.error('Mercado Pago webhook processing failed',{paymentId:dataId,code:err.code||'unknown'});return send(res,500,{error:'No se pudo registrar el pago.'})}finally{conn.release()}
+}
+
 async function route(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const p = url.pathname;
@@ -349,6 +402,7 @@ async function route(req, res) {
     const mime = staticTypes[file];
     if (mime) { res.writeHead(200, { 'content-type': mime, 'cache-control': file === 'logo.jpeg' ? 'public, max-age=86400' : 'no-cache' }); return res.end(require('node:fs').readFileSync(path.join(__dirname, 'public', file))); }
   }
+  if(req.method==='POST'&&p==='/api/webhooks/mercadopago')return handleMercadoPagoWebhook(req,res,url);
   if(req.method==='POST'&&p==='/api/webhooks/stripe')return handleStripeWebhook(req,res);
   if(req.method==='POST'&&['/api/webhooks/docmx','/api/webhooks/provider'].includes(p)){
     if(!process.env.DOCMX_WEBHOOK_SECRET)return send(res,503,{error:'DOCMX_WEBHOOK_SECRET no está configurado.'});
@@ -452,6 +506,25 @@ async function route(req, res) {
       await pool.query("UPDATE balance_topups SET stripe_session_id=$1,status=CASE WHEN status='failed' THEN 'pending' ELSE status END WHERE id=$2",[checkout.id,topupId]);
       return send(res,201,{url:checkout.url,topupId,amount:amountCents/100});
     }catch(err){await pool.query("UPDATE balance_topups SET status='failed' WHERE id=$1 AND status='pending' AND stripe_session_id IS NULL",[topupId]).catch(()=>{});console.error('Stripe Checkout session creation failed',{type:err.type||'unknown',code:err.code||'unknown'});return send(res,502,{error:'No se pudo iniciar el pago. Inténtalo de nuevo.'})}
+  }
+  if(req.method==='POST'&&p==='/api/mercadopago/checkout'){
+    if(!process.env.MERCADOPAGO_ACCESS_TOKEN||!process.env.MERCADOPAGO_WEBHOOK_SECRET)return send(res,503,{error:'Mercado Pago aún no está configurado.'});
+    const b=await body(req),amount=Number(b.amount),amountCents=Math.round(amount*100);
+    if(!Number.isFinite(amount)||amountCents<20000||amountCents>250000||Math.abs(amount*100-amountCents)>0.000001)return send(res,400,{error:'Elige una recarga entre $200.00 y $2,500.00 MXN.'});
+    const requestKey=String(req.headers['idempotency-key']||'');
+    if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestKey))return send(res,400,{error:'No se recibió una clave de intento de pago válida.'});
+    let appBase;try{appBase=new URL(process.env.PUBLIC_APP_URL||(process.env.NODE_ENV==='production'?'https://portal-tramites-zpax.onrender.com':`http://localhost:${PORT}`));if(appBase.protocol!=='https:')throw new Error('Mercado Pago requiere HTTPS.')}catch{return send(res,503,{error:'Configura una URL pública HTTPS en PUBLIC_APP_URL para activar Mercado Pago.'})}
+    const created=await pool.query(`INSERT INTO balance_topups(id,user_id,amount_cents,request_key,payment_provider) VALUES($1,$2,$3,$4,'mercadopago') ON CONFLICT (user_id,request_key) WHERE request_key IS NOT NULL DO NOTHING RETURNING *`,[crypto.randomUUID(),user.id,amountCents,requestKey]);
+    let topup=created.rows[0];
+    if(!topup){const existing=await pool.query('SELECT * FROM balance_topups WHERE user_id=$1 AND request_key=$2',[user.id,requestKey]);topup=existing.rows[0];if(!topup)return send(res,409,{error:'No se pudo recuperar este intento de recarga.'});if(topup.payment_provider!=='mercadopago'||Number(topup.amount_cents)!==amountCents)return send(res,409,{error:'Esta clave ya se usó para otra recarga. Inicia un nuevo intento.'});if(topup.status==='paid')return send(res,409,{error:'Esta recarga ya fue pagada y acreditada.'});if(topup.checkout_url)return send(res,200,{url:topup.checkout_url,topupId:topup.id,amount:amountCents/100});if(topup.mercadopago_preference_id){try{const oldResponse=await fetch(`https://api.mercadopago.com/checkout/preferences/${encodeURIComponent(topup.mercadopago_preference_id)}`,{headers:{authorization:`Bearer ${process.env.MERCADOPAGO_ACCESS_TOKEN}`,accept:'application/json'},signal:AbortSignal.timeout(15000)}),oldPreference=await oldResponse.json().catch(()=>({}));if(oldResponse.ok&&oldPreference.init_point){await pool.query('UPDATE balance_topups SET checkout_url=$1 WHERE id=$2',[oldPreference.init_point,topup.id]);return send(res,200,{url:oldPreference.init_point,topupId:topup.id,amount:amountCents/100})}}catch(err){console.error('Mercado Pago preference lookup failed',{code:err.code||'unknown'})}return send(res,502,{error:'No se pudo recuperar el checkout de Mercado Pago.'})}if(topup.status==='expired')return send(res,409,{error:'Este intento ya venció. Inicia una nueva recarga.'});if(topup.status==='failed')await pool.query("UPDATE balance_topups SET status='pending' WHERE id=$1 AND status='failed'",[topup.id]);}
+    const topupId=topup.id;
+    try{
+      const preferenceBody={items:[{id:topupId,title:'Recarga de saldo · Trámites Angelito',quantity:1,currency_id:'MXN',unit_price:amountCents/100}],external_reference:topupId,metadata:{topup_id:topupId,user_id:String(user.id)},notification_url:`${appBase.origin}/api/webhooks/mercadopago`,back_urls:{success:`${appBase.origin}/?recarga=ok&topup_id=${encodeURIComponent(topupId)}`,pending:`${appBase.origin}/?recarga=pendiente&topup_id=${encodeURIComponent(topupId)}`,failure:`${appBase.origin}/?recarga=cancelada&topup_id=${encodeURIComponent(topupId)}`},auto_return:'approved'};
+      const response=await fetch('https://api.mercadopago.com/checkout/preferences',{method:'POST',headers:{authorization:`Bearer ${process.env.MERCADOPAGO_ACCESS_TOKEN}`,'content-type':'application/json',accept:'application/json','x-idempotency-key':requestKey},body:JSON.stringify(preferenceBody),signal:AbortSignal.timeout(20000)}),preference=await response.json().catch(()=>({}));
+      if(!response.ok||!preference.id||!preference.init_point)throw Object.assign(new Error('Mercado Pago no pudo crear el checkout.'),{providerStatus:response.status});
+      await pool.query("UPDATE balance_topups SET mercadopago_preference_id=$1,checkout_url=$2,status=CASE WHEN status='failed' THEN 'pending' ELSE status END WHERE id=$3",[String(preference.id),preference.init_point,topupId]);
+      return send(res,201,{url:preference.init_point,topupId,amount:amountCents/100});
+    }catch(err){await pool.query("UPDATE balance_topups SET status='failed' WHERE id=$1 AND status='pending' AND mercadopago_preference_id IS NULL",[topupId]).catch(()=>{});console.error('Mercado Pago preference creation failed',{status:err.providerStatus||0,code:err.code||'unknown'});return send(res,502,{error:'No se pudo iniciar el pago con Mercado Pago. Inténtalo de nuevo.'})}
   }
   if(req.method==='GET'&&/^\/api\/orders\/\d+\/documents\/\d+\/download$/.test(p)){
     const [,orderId,indexText]=p.match(/^\/api\/orders\/(\d+)\/documents\/(\d+)\/download$/),manager=requireRole(user,['admin','operator']);

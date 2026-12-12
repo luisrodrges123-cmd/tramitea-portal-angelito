@@ -12,12 +12,12 @@ Portal web de solicitudes con registro, roles (`user`, `operator`, `admin`), cr�
 
 `render.yaml` declara la API key y el secreto como variables `sync: false`. En un Blueprint ya existente, completa sus valores en **Render → servicio web → Environment** y vuelve a desplegar. Nunca pegues credenciales en el repositorio, el frontend o capturas públicas.
 
-## Recargas con Stripe
+## Recargas con Mercado Pago (principal)
 
-- Configura `STRIPE_SECRET_KEY` y `STRIPE_WEBHOOK_SECRET` en **Render → servicio web → Environment**. `PUBLIC_APP_URL` ya apunta al dominio de producción.
-- En Stripe, crea un endpoint webhook `https://portal-tramites-zpax.onrender.com/api/webhooks/stripe` y escucha `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed` y `checkout.session.expired`. Copia el secreto de firma del endpoint a `STRIPE_WEBHOOK_SECRET`.
-- Las cuentas pueden recargar entre $200 y $2,500 MXN desde **Créditos**. El portal agrega saldo solo después de confirmar el pago con el webhook firmado; cada sesión y evento se procesa de forma idempotente.
-- No pongas claves de Stripe en Git ni las compartas en el chat. No se acredita el pago solo por volver a la página de éxito.
+- Configura `MERCADOPAGO_ACCESS_TOKEN` y `MERCADOPAGO_WEBHOOK_SECRET` en **Render → servicio web → Environment**. `PUBLIC_APP_URL` ya apunta al dominio de producción.
+- En Mercado Pago → Tus integraciones → Webhooks, registra `https://portal-tramites-zpax.onrender.com/api/webhooks/mercadopago` y activa el evento **Pagos**. Copia la firma secreta de esa aplicación a `MERCADOPAGO_WEBHOOK_SECRET`.
+- Desde **Créditos**, cada cuenta puede recargar entre $200 y $2,500 MXN. El servidor consulta el pago a Mercado Pago y solo acredita el saldo cuando el pago aparece aprobado, con protección contra notificaciones repetidas.
+- El portal no acredita saldo por regresar desde la página de éxito. No subas el token ni la firma secreta a Git ni los compartas en el chat.
 
 ## Integración DocMX
 

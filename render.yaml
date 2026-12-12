@@ -26,6 +26,10 @@ services:
         sync: false
       - key: STRIPE_WEBHOOK_SECRET
         sync: false
+      - key: MERCADOPAGO_ACCESS_TOKEN
+        sync: false
+      - key: MERCADOPAGO_WEBHOOK_SECRET
+        sync: false
       - key: PUBLIC_APP_URL
         value: https://portal-tramites-zpax.onrender.com
       - key: ADMIN_EMAIL
