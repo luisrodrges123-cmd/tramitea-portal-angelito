@@ -155,6 +155,15 @@ async function rawBody(req) { const chunks=[];let size=0;for await(const chunk o
 const cleanUser = ({ id, name, email, role, balance, active, created_at }) => ({ id, name, email, role, balance: Number(balance), active, createdAt: created_at });
 function publicOrder(x){return{id:x.id,userId:x.user_id,customerName:x.customer_name,serviceId:x.service_id,serviceName:x.service_name,details:x.details,status:x.status,credits:Number(x.credits),adminNote:x.admin_note,external_order_id:x.external_order_id,providerOrderId:x.provider_order_id,providerExternalOrderId:x.provider_external_order_id,providerError:x.provider_error,documentUrl:x.document_url,documents:Array.isArray(x.documents)?x.documents:[],providerCheckedAt:x.provider_checked_at,isProviderOrder:Boolean(x.provider_external_order_id||x.provider_order_id),createdAt:x.created_at,updatedAt:x.updated_at};}
 function orderDocumentUrls(order){return [...new Set([order.document_url,...(Array.isArray(order.documents)?order.documents:[])].filter(x=>typeof x==='string'&&x.startsWith('https://')))]}
+function safeFilenamePart(value,max=60){return String(value??'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/[^A-Za-z0-9_-]+/g,'-').replace(/[-_]{2,}/g,'-').replace(/^[-_]+|[-_]+$/g,'').slice(0,max).replace(/[-_]+$/g,'');}
+function orderDownloadFilename(order,index,extension){
+  const formData=order.details?.formData&&typeof order.details.formData==='object'&&!Array.isArray(order.details.formData)?order.details.formData:{};
+  const identifiers=[['curp','CURP'],['rfc','RFC'],['nss','NSS'],['idcif','IdCIF']];
+  const normalizedFields=Object.entries(formData).reduce((fields,[key,value])=>{fields[String(key).toLowerCase()]=value;return fields;},{});
+  const identity=identifiers.map(([key,label])=>{const value=normalizedFields[key];return typeof value==='string'&&value.trim()?`${label}-${safeFilenamePart(value,24)}`:''}).filter(Boolean).slice(0,2).join('-')||`folio-${safeFilenamePart(order.external_order_id,36)||order.id}`;
+  const service=safeFilenamePart(order.service_name,48)||'tramite';
+  return `${service}-${identity}-documento-${index+1}${extension}`;
+}
 function safeDocumentUrl(value){try{const url=value instanceof URL?value:new URL(value),hostname=url.hostname.toLowerCase().replace(/^\[|\]$/g,'');return url.protocol==='https:'&&!url.username&&!url.password&&(!url.port||url.port==='443')&&net.isIP(hostname)===0&&!/^(localhost|.*\.localhost|.*\.local|.*\.internal|.*\.lan)$/.test(hostname)}catch{return false}}
 async function refundLocalOrder(conn,order,note,actorId=null){const exists=await conn.query("SELECT id FROM credit_ledger WHERE order_id=$1 AND kind='refund' LIMIT 1",[order.id]);if(exists.rowCount)return false;await conn.query("INSERT INTO credit_ledger(user_id,order_id,amount,kind,note,actor_id) VALUES($1,$2,$3,'refund',$4,$5)",[order.user_id,order.id,order.credits,note,actorId]);await conn.query('UPDATE users SET balance=balance+$1 WHERE id=$2',[order.credits,order.user_id]);return true;}
 async function auth(req) {
@@ -404,7 +413,7 @@ async function route(req, res) {
       if(upstream.body)for await(const chunk of upstream.body){byteLength+=chunk.length;if(byteLength>maxBytes){await upstream.body.cancel();return send(res,413,{error:'El documento supera el límite de descarga de 25 MB.'});}chunks.push(Buffer.from(chunk));}
       const bytes=Buffer.concat(chunks),isPdf=bytes.subarray(0,5).toString('ascii')==='%PDF-',outputType=isPdf?'application/pdf':contentType||'application/octet-stream',extensions={'application/pdf':'.pdf','application/msword':'.doc','application/vnd.openxmlformats-officedocument.wordprocessingml.document':'.docx','application/vnd.ms-excel':'.xls','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':'.xlsx','image/png':'.png','image/jpeg':'.jpg','image/webp':'.webp'};
       const remoteExtension=path.extname(new URL(upstream.url||target.href).pathname).toLowerCase(),allowedExtensions=new Set(['.pdf','.doc','.docx','.xls','.xlsx','.png','.jpg','.jpeg','.webp']);
-      const extension=isPdf?'.pdf':extensions[contentType]||(allowedExtensions.has(remoteExtension)?remoteExtension:'.bin'),filename=`tramite-${order.id}-documento-${index+1}${extension}`;
+      const extension=isPdf?'.pdf':extensions[contentType]||(allowedExtensions.has(remoteExtension)?remoteExtension:'.bin'),filename=orderDownloadFilename(order,index,extension);
       res.writeHead(200,{'content-type':outputType,'content-length':String(bytes.length),'content-disposition':`attachment; filename="${filename}"`,'cache-control':'private, no-store','x-content-type-options':'nosniff'});return res.end(bytes);
     }catch(err){if(!res.headersSent)return send(res,502,{error:'No se pudo descargar el documento. Vuelve a intentarlo.'});res.destroy(err);return;}
   }
