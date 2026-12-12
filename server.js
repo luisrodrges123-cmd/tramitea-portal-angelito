@@ -77,15 +77,15 @@ async function init() {
     CREATE TABLE IF NOT EXISTS announcements (
       id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL, message TEXT NOT NULL,
       severity TEXT NOT NULL DEFAULT 'info' CHECK (severity IN ('info','warning','urgent')),
-      source TEXT NOT NULL DEFAULT 'DocMX', source_key TEXT UNIQUE,
+      source TEXT NOT NULL DEFAULT 'Portal', source_key TEXT UNIQUE,
       active BOOLEAN NOT NULL DEFAULT TRUE, created_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS announcements_active_created_idx ON announcements(active, created_at DESC);
     INSERT INTO announcements(source_key,title,message,severity,source,active,created_at) VALUES
-      ('docmx-infonavit-2026-12-09','Infonavit intermitente','Los servicios de Infonavit pueden estar lentos. Toma tus precauciones.','info','DocMX',TRUE,'2026-12-09 10:55:00-07'),
-      ('docmx-sat-2026-12-08','SAT lento','El SAT se encuentra lento debido a eventos de convivencia. Gracias por tu comprensión.','info','DocMX',TRUE,'2026-12-08 10:00:00-07'),
-      ('docmx-semanas-2026-11-30','Semanas subdelegación','Las semanas cotizadas de Subdelegación están saturadas. Gracias por tu comprensión.','info','DocMX',TRUE,'2026-11-30 13:43:00-07')
+      ('docmx-infonavit-2026-12-09','Infonavit intermitente','Los servicios de Infonavit pueden estar lentos. Toma tus precauciones.','info','Portal',TRUE,'2026-12-09 10:55:00-07'),
+      ('docmx-sat-2026-12-08','SAT lento','El SAT se encuentra lento debido a eventos de convivencia. Gracias por tu comprensión.','info','Portal',TRUE,'2026-12-08 10:00:00-07'),
+      ('docmx-semanas-2026-11-30','Semanas subdelegación','Las semanas cotizadas de Subdelegación están saturadas. Gracias por tu comprensión.','info','Portal',TRUE,'2026-11-30 13:43:00-07')
     ON CONFLICT (source_key) DO NOTHING;
   `);
   const priceConn=await pool.connect();
@@ -178,14 +178,14 @@ function validText(value, max = 160) { return typeof value === 'string' && value
 class DocmxError extends Error { constructor(message,status=0,retryable=true,retryAfter=0){super(message);this.name='DocmxError';this.status=status;this.retryable=retryable;this.retryAfter=Math.max(0,Number(retryAfter)||0);} }
 async function docmxRequest(endpoint,{method='GET',body:payload}={}) {
   const base=String(process.env.DOCMX_API_BASE||'').replace(/\/+$/,'');
-  if(!base||!process.env.DOCMX_API_KEY)throw new DocmxError('Configura DOCMX_API_BASE y DOCMX_API_KEY en Render.',503,false);
+  if(!base||!process.env.DOCMX_API_KEY)throw new DocmxError('Configura la URL base y la clave de la API en las variables de entorno de Render.',503,false);
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);
   try{
     const response=await fetch(`${base}${endpoint}`,{method,signal:controller.signal,headers:{'X-API-Key':process.env.DOCMX_API_KEY,'ngrok-skip-browser-warning':'1',...(payload?{'content-type':'application/json'}:{})},...(payload?{body:JSON.stringify(payload)}:{})});
     const parsed=await response.json().catch(()=>({}));
-    if(!response.ok||parsed.success===false){const message=String(parsed.error?.message||parsed.error||parsed.message||`DocMX respondió HTTP ${response.status}.`),retryAfter=Number(parsed.retry_after||response.headers.get('retry-after')||0);throw new DocmxError(message,response.status,response.status===408||response.status===429||response.status>=500,retryAfter);}
+    if(!response.ok||parsed.success===false){const message=String(parsed.error?.message||parsed.error||parsed.message||`El proveedor respondió HTTP ${response.status}.`),retryAfter=Number(parsed.retry_after||response.headers.get('retry-after')||0);throw new DocmxError(message,response.status,response.status===408||response.status===429||response.status>=500,retryAfter);}
     return parsed.data??parsed;
-  }catch(err){if(err instanceof DocmxError)throw err;throw new DocmxError('No se pudo confirmar la respuesta de DocMX. Reintenta con el mismo folio.',0,true);}finally{clearTimeout(timer);}
+  }catch(err){if(err instanceof DocmxError)throw err;throw new DocmxError('No se pudo confirmar la respuesta del proveedor. Reintenta con el mismo folio.',0,true);}finally{clearTimeout(timer);}
 }
 function normalizeProviderFields(input){
   let values=input,requiredKeys=null;
@@ -228,7 +228,7 @@ function serviceFormType(service) {
 function validateOrderDetails(service, details) {
   const type = serviceFormType(service);
   const fields=Array.isArray(service.form_fields)?service.form_fields:[];
-  if (!type&&!fields.length) { const providerId=String(service.provider_service_id||'').toLowerCase(),noFormData=Object.hasOwn(DOCMX_FORM_FIELDS,providerId)&&DOCMX_FORM_FIELDS[providerId].length===0; if(service.provider_service_id&&!noFormData)return 'DocMX no publicó el esquema de captura para este servicio; no se envió ni cobró.'; return null; }
+  if (!type&&!fields.length) { const providerId=String(service.provider_service_id||'').toLowerCase(),noFormData=Object.hasOwn(DOCMX_FORM_FIELDS,providerId)&&DOCMX_FORM_FIELDS[providerId].length===0; if(service.provider_service_id&&!noFormData)return 'El proveedor no publicó los campos de captura para este servicio; no se envió ni cobró.'; return null; }
   if (!details || !details.formData || typeof details.formData !== 'object'||Array.isArray(details.formData)) return 'Completa los campos requeridos del servicio.';
   const f = details.formData;
   if(fields.length){for(const field of fields){const value=String(f[field.key]??'').trim();if(field.required&&value.length===0)return`Falta el campo ${field.label}.`;if(value.length>field.maxLength)return`El campo ${field.label} supera ${field.maxLength} caracteres.`;if(!value)continue;const key=field.key.toLowerCase();if(key==='curp'&&!/^[A-Z0-9]{18}$/i.test(value))return'La CURP debe tener 18 caracteres alfanuméricos.';if(key==='rfc'&&!/^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/i.test(value))return'El RFC debe tener 12 o 13 caracteres con formato válido.';if(key==='idcif'&&!/^[A-Z0-9]{11}$/i.test(value))return'El IdCIF debe tener 11 caracteres alfanuméricos.';if(key==='nss'&&!/^\d{11}$/.test(value))return'El NSS debe tener 11 dígitos.';if(field.type==='email'&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value))return`El correo del campo ${field.label} no es válido.`;}return null;}
@@ -262,11 +262,11 @@ async function createDocmxOrderForLocal(localOrderId){
   try{
     const result=await docmxRequest('/api/b2b/orders',{method:'POST',body:{service_id:order.provider_service_id,form_data:order.details?.formData||{},external_order_id:providerExternalId}});
     const id=result.id??result.order_id;
-    if(id==null)throw new DocmxError('DocMX no devolvió el identificador de la orden; reintenta con el mismo folio.',0,true);
+    if(id==null)throw new DocmxError('El proveedor no devolvió el identificador de la orden; reintenta con el mismo folio.',0,true);
     return await applyDocmxUpdate(order.id,result,{providerOrderId:String(id),providerExternalOrderId:providerExternalId});
   }catch(err){
     if(err instanceof DocmxError&&!err.retryable){return await applyDocmxUpdate(order.id,{status:'failed',error_message:err.message},{providerExternalOrderId:providerExternalId,providerError:err.message});}
-    await pool.query('UPDATE orders SET provider_external_order_id=COALESCE(provider_external_order_id,$1),provider_error=$2,provider_checked_at=NOW(),updated_at=NOW() WHERE id=$3',[providerExternalId,String(err.message||'No se pudo confirmar la conexión con DocMX.').slice(0,500),order.id]);
+    await pool.query('UPDATE orders SET provider_external_order_id=COALESCE(provider_external_order_id,$1),provider_error=$2,provider_checked_at=NOW(),updated_at=NOW() WHERE id=$3',[providerExternalId,String(err.message||'No se pudo confirmar la conexión con el proveedor.').slice(0,500),order.id]);
     throw err;
   }
 }
@@ -306,7 +306,7 @@ async function route(req, res) {
     const mime = staticTypes[file];
     if (mime) { res.writeHead(200, { 'content-type': mime, 'cache-control': file === 'logo.jpeg' ? 'public, max-age=86400' : 'no-cache' }); return res.end(require('node:fs').readFileSync(path.join(__dirname, 'public', file))); }
   }
-  if(req.method==='POST'&&p==='/api/webhooks/docmx'){
+  if(req.method==='POST'&&['/api/webhooks/docmx','/api/webhooks/provider'].includes(p)){
     if(!process.env.DOCMX_WEBHOOK_SECRET)return send(res,503,{error:'DOCMX_WEBHOOK_SECRET no está configurado.'});
     let raw;try{raw=await rawBody(req)}catch(err){return send(res,413,{error:err.message})}
     const signature=String(req.headers['x-docmx-signature']||''),expected=`sha256=${crypto.createHmac('sha256',process.env.DOCMX_WEBHOOK_SECRET).update(raw).digest('hex')}`;
@@ -315,7 +315,7 @@ async function route(req, res) {
     const eventName=String(req.headers['x-docmx-event']||event.event||''),providerOrderId=String(event.order_id||event.id||''),providerExternalId=String(event.external_order_id||'');
     if(!['order.completed','order.failed'].includes(eventName))return send(res,200,{ok:true,ignored:true});
     const found=await pool.query('SELECT id FROM orders WHERE ($1<>\'\' AND provider_order_id=$1) OR ($2<>\'\' AND (provider_external_order_id=$2 OR external_order_id=$2)) ORDER BY id DESC LIMIT 1',[providerOrderId,providerExternalId]);
-    if(!found.rowCount)return send(res,404,{error:'Orden DocMX no encontrada.'});
+    if(!found.rowCount)return send(res,404,{error:'Orden no encontrada.'});
     if(eventName==='order.completed')event.status='completed';else if(eventName==='order.failed')event.status='failed';
     const updated=await applyDocmxUpdate(found.rows[0].id,event,{providerOrderId:providerOrderId||null,providerExternalOrderId:providerExternalId||null});
     return send(res,200,{ok:true,orderId:updated.id,status:updated.status});
@@ -341,17 +341,17 @@ async function route(req, res) {
   if (!user) return send(res, 401, { error: 'Inicia sesión para continuar.' });
 
   if (req.method === 'GET' && p === '/api/announcements') {
-    const result=await pool.query('SELECT id,title,message,severity,source,active,created_at,updated_at FROM announcements WHERE active=TRUE ORDER BY created_at DESC,id DESC');
+    const result=await pool.query('SELECT id,title,message,severity,CASE WHEN LOWER(source)=\'docmx\' THEN \'Portal\' ELSE source END AS source,active,created_at,updated_at FROM announcements WHERE active=TRUE ORDER BY created_at DESC,id DESC');
     return send(res,200,{announcements:result.rows.map(x=>({id:x.id,title:x.title,message:x.message,severity:x.severity,source:x.source,active:x.active,createdAt:x.created_at,updatedAt:x.updated_at}))});
   }
   if (user.role==='admin' && req.method==='GET' && p==='/api/admin/announcements') {
-    const result=await pool.query('SELECT id,title,message,severity,source,active,created_at,updated_at FROM announcements ORDER BY created_at DESC,id DESC');
+    const result=await pool.query('SELECT id,title,message,severity,CASE WHEN LOWER(source)=\'docmx\' THEN \'Portal\' ELSE source END AS source,active,created_at,updated_at FROM announcements ORDER BY created_at DESC,id DESC');
     return send(res,200,{announcements:result.rows.map(x=>({id:x.id,title:x.title,message:x.message,severity:x.severity,source:x.source,active:x.active,createdAt:x.created_at,updatedAt:x.updated_at}))});
   }
   if (user.role==='admin' && req.method==='POST' && p==='/api/admin/announcements') {
     const b=await body(req),title=String(b.title||'').trim(),message=String(b.message||'').trim(),severity=String(b.severity||'info');
     if(!validText(title,120)||!validText(message,800)||!['info','warning','urgent'].includes(severity))return send(res,400,{error:'Escribe un título, un aviso de hasta 800 caracteres y una prioridad válida.'});
-    const result=await pool.query('INSERT INTO announcements(title,message,severity,source,active,created_by) VALUES($1,$2,$3,\'DocMX\',$4,$5) RETURNING id,title,message,severity,source,active,created_at,updated_at',[title,message,severity,b.active!==false,user.id]);
+    const result=await pool.query('INSERT INTO announcements(title,message,severity,source,active,created_by) VALUES($1,$2,$3,\'Portal\',$4,$5) RETURNING id,title,message,severity,source,active,created_at,updated_at',[title,message,severity,b.active!==false,user.id]);
     const x=result.rows[0];return send(res,201,{announcement:{id:x.id,title:x.title,message:x.message,severity:x.severity,source:x.source,active:x.active,createdAt:x.created_at,updatedAt:x.updated_at}});
   }
   if (user.role==='admin' && req.method==='PATCH' && /^\/api\/admin\/announcements\/\d+$/.test(p)) {
@@ -368,12 +368,12 @@ async function route(req, res) {
   if(user.role==='admin'&&req.method==='POST'&&p==='/api/admin/docmx/sync-catalog'){
     let result;try{result=await docmxRequest('/api/b2b/services')}catch(err){return send(res,err.status===429?429:502,{error:err.message,retry_after:err.retryAfter||0},err.retryAfter?{'retry-after':String(err.retryAfter)}:{})}
     const list=Array.isArray(result)?result:[result.services,result.catalog,result.items,result.data?.services,result.data?.items].find(Array.isArray);
-    if(!list||!list.length)return send(res,502,{error:'DocMX respondió sin una lista de servicios reconocible o vacía.'});
+    if(!list||!list.length)return send(res,502,{error:'El proveedor respondió sin una lista de servicios reconocible o vacía.'});
     const conn=await pool.connect();let synced=0,skipped=0,totalFields=0,withoutFields=0;const withoutFieldServices=[],noFormDataServices=[];
-    try{await conn.query('BEGIN');for(const item of list){const providerId=String(item.service_id??item.id??'').trim(),name=String(item.name??item.title??'').trim(),category=String(item.category??item.group??'Otros').trim().slice(0,80),description=String(item.description??item.description_text??'Servicio disponible en el catálogo DocMX.').trim().slice(0,500),price=Number(item.price??item.price_mxn),currency=String(item.currency??'MXN').toUpperCase(),eta=String(item.estimated_time??item.eta??'Por confirmar').trim().slice(0,80),providedFields=normalizeProviderFields(providerFieldsOf(item)),fields=providedFields.length?providedFields:fallbackDocmxFields(providerId);
+    try{await conn.query('BEGIN');for(const item of list){const providerId=String(item.service_id??item.id??'').trim(),name=String(item.name??item.title??'').trim(),category=String(item.category??item.group??'Otros').trim().slice(0,80),description=String(item.description??item.description_text??'Servicio disponible para solicitar.').trim().slice(0,500),price=Number(item.price??item.price_mxn),currency=String(item.currency??'MXN').toUpperCase(),eta=String(item.estimated_time??item.eta??'Por confirmar').trim().slice(0,80),providedFields=normalizeProviderFields(providerFieldsOf(item)),fields=providedFields.length?providedFields:fallbackDocmxFields(providerId);
       if(!validText(providerId,140)||!validText(name,140)||currency!=='MXN'||!Number.isFinite(price)||price<0||price>100000){skipped++;continue;}
       if(fields.length)totalFields+=fields.length;else if(Object.hasOwn(DOCMX_FORM_FIELDS,providerId.toLowerCase()))noFormDataServices.push({service_id:providerId,name});else{withoutFields++;withoutFieldServices.push({service_id:providerId,name});}
-      await conn.query(`INSERT INTO services(name,category,description,price,provider_price,price_markup,eta,provider_service_id,form_fields,active) VALUES($1,$2,$3,$4+$9,$4,$9,$5,$6,$7::jsonb,TRUE) ON CONFLICT (provider_service_id) WHERE provider_service_id IS NOT NULL DO UPDATE SET name=EXCLUDED.name,category=EXCLUDED.category,description=EXCLUDED.description,price=CASE WHEN services.price_override THEN services.price ELSE EXCLUDED.provider_price+services.price_markup END,provider_price=EXCLUDED.provider_price,eta=EXCLUDED.eta,form_fields=CASE WHEN jsonb_array_length(EXCLUDED.form_fields)>0 OR $8::boolean THEN EXCLUDED.form_fields ELSE services.form_fields END,active=TRUE`,[name,category||'Otros',description||'Servicio disponible en el catálogo DocMX.',price,eta||'Por confirmar',providerId,JSON.stringify(fields),Object.hasOwn(DOCMX_FORM_FIELDS,providerId.toLowerCase())&&DOCMX_FORM_FIELDS[providerId.toLowerCase()].length===0,DOCMX_PRICE_MARKUP]);synced++;
+      await conn.query(`INSERT INTO services(name,category,description,price,provider_price,price_markup,eta,provider_service_id,form_fields,active) VALUES($1,$2,$3,$4+$9,$4,$9,$5,$6,$7::jsonb,TRUE) ON CONFLICT (provider_service_id) WHERE provider_service_id IS NOT NULL DO UPDATE SET name=EXCLUDED.name,category=EXCLUDED.category,description=EXCLUDED.description,price=CASE WHEN services.price_override THEN services.price ELSE EXCLUDED.provider_price+services.price_markup END,provider_price=EXCLUDED.provider_price,eta=EXCLUDED.eta,form_fields=CASE WHEN jsonb_array_length(EXCLUDED.form_fields)>0 OR $8::boolean THEN EXCLUDED.form_fields ELSE services.form_fields END,active=TRUE`,[name,category||'Otros',description||'Servicio disponible para solicitar.',price,eta||'Por confirmar',providerId,JSON.stringify(fields),Object.hasOwn(DOCMX_FORM_FIELDS,providerId.toLowerCase())&&DOCMX_FORM_FIELDS[providerId.toLowerCase()].length===0,DOCMX_PRICE_MARKUP]);synced++;
     }const providerIds=list.map(item=>String(item.service_id??item.id??'').trim()).filter(Boolean);if(providerIds.length)await conn.query('UPDATE services SET active=FALSE WHERE provider_service_id IS NOT NULL AND NOT (provider_service_id=ANY($1::text[]))',[providerIds]);await conn.query('COMMIT');return send(res,200,{ok:true,synced,skipped,total:list.length,totalFields,withoutFields,withoutFieldServices,noFormDataServices});}catch(err){await conn.query('ROLLBACK');throw err;}finally{conn.release();}
   }
   if (req.method === 'GET' && p === '/api/services') {
@@ -435,7 +435,7 @@ async function route(req, res) {
     try{const found=await conn.query('SELECT o.*,s.provider_service_id FROM orders o JOIN services s ON s.id=o.service_id WHERE o.id=$1',[id]);if(!found.rowCount||(!manage&&String(found.rows[0].user_id)!==String(user.id)))return send(res,404,{error:'Solicitud no encontrada.'});order=found.rows[0];}finally{conn.release();}
     if(order.status!=='pending')return send(res,409,{error:'Solo se pueden cancelar solicitudes pendientes.'});
     if(order.provider_service_id){
-      if(!order.provider_order_id)return send(res,409,{error:'La orden todavía se está confirmando con DocMX. Reintenta consultar antes de cancelar.'});
+      if(!order.provider_order_id)return send(res,409,{error:'La orden todavía se está confirmando con el proveedor. Reintenta consultar antes de cancelar.'});
       try{await docmxRequest(`/api/b2b/orders/${encodeURIComponent(order.provider_order_id)}`,{method:'DELETE'});}catch(err){return send(res,err.status===409?409:err.status===429?429:502,{error:err.message,retryable:Boolean(err.retryable),retry_after:err.retryAfter||0});}
       const updated=await applyDocmxUpdate(order.id,{status:'cancelled'},{providerOrderId:order.provider_order_id,providerExternalOrderId:order.provider_external_order_id});
       return send(res,200,{ok:true,order:updated});
@@ -565,7 +565,7 @@ async function route(req, res) {
     const services=[];
     for(let i=0;i<b.services.length;i++){
       const s=b.services[i];if(!s||typeof s!=='object'||Array.isArray(s))return send(res,400,{error:`Fila ${i+1}: se esperaba un objeto de servicio.`});
-      const providerServiceId=s.service_id==null?'':String(s.service_id).trim(),name=String(s.name||'').trim(),isProviderFormat=Object.hasOwn(s,'service_id')||Object.hasOwn(s,'estimated_time')||Object.hasOwn(s,'required_fields'),category=String(s.category||(isProviderFormat?'DocMX':'')).trim(),description=String(s.description||(isProviderFormat?'Servicio disponible en el catálogo DocMX.':'' )).trim(),eta=String(s.eta||s.estimated_time||(isProviderFormat?'Por confirmar':'')).trim(),price=Number(s.price??s.price_mxn??s.base_price),currency=String(s.currency||'MXN').trim().toUpperCase(),providedFields=normalizeProviderFields(providerFieldsOf(s)),fields=providedFields.length?providedFields:fallbackDocmxFields(providerServiceId);
+      const providerServiceId=s.service_id==null?'':String(s.service_id).trim(),name=String(s.name||'').trim(),isProviderFormat=Object.hasOwn(s,'service_id')||Object.hasOwn(s,'estimated_time')||Object.hasOwn(s,'required_fields'),category=String(s.category||(isProviderFormat?'Otros':'')).trim(),description=String(s.description||(isProviderFormat?'Servicio disponible para solicitar.':'' )).trim(),eta=String(s.eta||s.estimated_time||(isProviderFormat?'Por confirmar':'')).trim(),price=Number(s.price??s.price_mxn??s.base_price),currency=String(s.currency||'MXN').trim().toUpperCase(),providedFields=normalizeProviderFields(providerFieldsOf(s)),fields=providedFields.length?providedFields:fallbackDocmxFields(providerServiceId);
       if(!validText(name,140))return send(res,400,{error:`Fila ${i+1}: nombre inválido.`});
       if(isProviderFormat&&(!validText(providerServiceId,140)||currency!=='MXN'))return send(res,400,{error:`Fila ${i+1}: service_id es obligatorio y currency debe ser MXN.`});
       if(!validText(category,80)||!validText(description,500)||!validText(eta,80)||!Number.isFinite(price)||price<0||price>100000)return send(res,400,{error:`Fila ${i+1}: categoría, descripción, tiempo o precio inválido.`});
@@ -582,7 +582,7 @@ async function route(req, res) {
   if (user.role === 'admin' && req.method === 'PATCH' && /^\/api\/admin\/services\/\d+$/.test(p)) {
     const id=p.split('/').pop(),b=await body(req),hasPrice=Object.hasOwn(b,'price'),useProviderPrice=b.useProviderPrice===true;
     if(hasPrice&&(!Number.isFinite(Number(b.price))||Number(b.price)<0||Number(b.price)>100000))return send(res,400,{error:'El precio debe estar entre $0 y $100,000 MXN.'});
-    if(useProviderPrice&&!hasPrice){const r=await pool.query('UPDATE services SET price=provider_price+price_markup,price_override=FALSE,active=COALESCE($1,active) WHERE id=$2 AND provider_price IS NOT NULL RETURNING id,price',[typeof b.active==='boolean'?b.active:null,id]);return r.rowCount?send(res,200,{ok:true,service:r.rows[0]}):send(res,404,{error:'No se encontró un precio DocMX para este servicio.'});}
+    if(useProviderPrice&&!hasPrice){const r=await pool.query('UPDATE services SET price=provider_price+price_markup,price_override=FALSE,active=COALESCE($1,active) WHERE id=$2 AND provider_price IS NOT NULL RETURNING id,price',[typeof b.active==='boolean'?b.active:null,id]);return r.rowCount?send(res,200,{ok:true,service:r.rows[0]}):send(res,404,{error:'No se encontró un precio del proveedor para este servicio.'});}
     if(hasPrice){const r=await pool.query('UPDATE services SET price=$1,price_override=(provider_service_id IS NOT NULL),active=COALESCE($2,active) WHERE id=$3 RETURNING id,price,price_override',[Number(b.price),typeof b.active==='boolean'?b.active:null,id]);return r.rowCount?send(res,200,{ok:true,service:r.rows[0]}):send(res,404,{error:'Servicio no encontrado.'});}
     if(typeof b.active==='boolean'){const r=await pool.query('UPDATE services SET active=$1 WHERE id=$2 RETURNING id',[b.active,id]);return r.rowCount?send(res,200,{ok:true}):send(res,404,{error:'Servicio no encontrado.'});}
     return send(res,400,{error:'No hay cambios para guardar.'});
@@ -590,7 +590,7 @@ async function route(req, res) {
   if (requireRole(user,['admin','operator']) && req.method === 'PATCH' && /^\/api\/admin\/orders\/\d+$/.test(p)) {
     const id=p.split('/').pop(),b=await body(req); if(!STATUSES.includes(b.status)) return send(res,400,{error:'Estado inválido.'});
     const conn=await pool.connect(); try { await conn.query('BEGIN'); const q=await conn.query('SELECT o.*,s.provider_service_id FROM orders o JOIN services s ON s.id=o.service_id WHERE o.id=$1 FOR UPDATE OF o',[id]); if(!q.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Solicitud no encontrada.'});} const o=q.rows[0];
-      if(o.provider_service_id){await conn.query('ROLLBACK');return send(res,409,{error:'El estado de una orden DocMX se actualiza con el webhook o consultando la orden.'});}
+      if(o.provider_service_id){await conn.query('ROLLBACK');return send(res,409,{error:'El estado de esta solicitud se actualiza con el webhook o consultando la orden.'});}
       if(['failed','cancelled','completed'].includes(o.status)&&o.status!==b.status){await conn.query('ROLLBACK');return send(res,409,{error:'Una solicitud terminada no puede cambiar de estado.'});}
       if(['failed','cancelled'].includes(b.status)&&!['failed','cancelled'].includes(o.status))await refundLocalOrder(conn,o,`Reembolso de solicitud #${o.id}`,user.id);
       const updated=await conn.query('UPDATE orders SET status=$1,admin_note=$2,updated_at=NOW() WHERE id=$3 RETURNING id,status,admin_note',[b.status,String(b.adminNote||'').slice(0,500),id]); await conn.query('COMMIT'); return send(res,200,{order:updated.rows[0]});
