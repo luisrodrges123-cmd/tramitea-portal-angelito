@@ -130,6 +130,13 @@ async function init() {
       console.log('Cuenta administradora inicial creada.');
     }
   }
+  const adminBalanceConn=await pool.connect();
+  try{
+    await adminBalanceConn.query('BEGIN');
+    const cleared=await adminBalanceConn.query("UPDATE users SET balance=0 WHERE role='admin' AND balance>0 RETURNING id,balance");
+    for(const account of cleared.rows)await adminBalanceConn.query("INSERT INTO credit_ledger(user_id,amount,kind,note,actor_id) VALUES($1,$2,'adjustment',$3,$1)",[account.id,-Number(account.balance),'Saldo retirado: las cuentas de administrador no manejan créditos.']);
+    await adminBalanceConn.query('COMMIT');
+  }catch(error){await adminBalanceConn.query('ROLLBACK');throw error;}finally{adminBalanceConn.release();}
 }
 async function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -173,7 +180,7 @@ async function body(req) {
   return raw ? JSON.parse(raw) : {};
 }
 async function rawBody(req) { const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>1_000_000)throw Object.assign(new Error('Cuerpo demasiado grande.'),{status:413});chunks.push(chunk);}return Buffer.concat(chunks); }
-const cleanUser = ({ id, name, email, role, balance, active, created_at }) => ({ id, name, email, role, balance: Number(balance), active, createdAt: created_at });
+const cleanUser = ({ id, name, email, role, balance, active, created_at }) => ({ id, name, email, role, balance: role==='admin'?0:Number(balance), active, createdAt: created_at });
 function publicOrder(x){return{id:x.id,userId:x.user_id,customerName:x.customer_name,serviceId:x.service_id,serviceName:x.service_name,details:x.details,status:x.status,credits:Number(x.credits),adminNote:x.admin_note,external_order_id:x.external_order_id,providerOrderId:x.provider_order_id,providerExternalOrderId:x.provider_external_order_id,providerError:x.provider_error,documentUrl:x.document_url,documents:Array.isArray(x.documents)?x.documents:[],providerCheckedAt:x.provider_checked_at,isProviderOrder:Boolean(x.provider_external_order_id||x.provider_order_id),createdAt:x.created_at,updatedAt:x.updated_at};}
 function orderDocumentUrls(order){return [...new Set([order.document_url,...(Array.isArray(order.documents)?order.documents:[])].filter(x=>typeof x==='string'&&x.startsWith('https://')))]}
 function safeFilenamePart(value,max=60){return String(value??'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/[^A-Za-z0-9_-]+/g,'-').replace(/[-_]{2,}/g,'-').replace(/^[-_]+|[-_]+$/g,'').slice(0,max).replace(/[-_]+$/g,'');}
@@ -437,6 +444,7 @@ async function route(req, res) {
   const user = await auth(req);
   if (req.method === 'GET' && p === '/api/auth/me') return user ? send(res, 200, { user }) : send(res, 401, { error: 'Inicia sesión.' });
   if (!user) return send(res, 401, { error: 'Inicia sesión para continuar.' });
+  if(user.role==='admin'&&((req.method==='GET'&&['/api/ledger','/api/topups'].includes(p))||(req.method==='POST'&&['/api/stripe/checkout','/api/mercadopago/checkout','/api/orders','/api/orders/batch'].includes(p))))return send(res,403,{error:'Las cuentas de administrador no manejan saldo ni envían solicitudes.'});
 
   if (req.method === 'GET' && p === '/api/announcements') {
     const result=await pool.query('SELECT id,title,message,severity,CASE WHEN LOWER(source)=\'docmx\' THEN \'Portal\' ELSE source END AS source,active,created_at,updated_at FROM announcements WHERE active=TRUE ORDER BY created_at DESC,id DESC');
@@ -648,6 +656,7 @@ async function route(req, res) {
   if(user.role==='admin'&&req.method==='GET'&&/^\/api\/admin\/users\/\d+\/activity$/.test(p)) {
     const userId=p.split('/')[4],target=await pool.query('SELECT id,name,email,role,balance,active,created_at FROM users WHERE id=$1',[userId]);
     if(!target.rowCount)return send(res,404,{error:'Usuario no encontrado.'});
+    if(target.rows[0].role==='admin')return send(res,403,{error:'Las cuentas de administrador no manejan saldo.'});
     const [summary,entries]=await Promise.all([
       pool.query(`SELECT COUNT(*)::int AS movement_count,COUNT(*) FILTER (WHERE kind='debit')::int AS charge_count,
         COALESCE(SUM(CASE WHEN kind='debit' AND amount<0 THEN -amount ELSE 0 END),0) AS charged,
@@ -673,14 +682,14 @@ async function route(req, res) {
     const userId=p.split('/')[4],target=await pool.query('SELECT id,name,email,role,balance,active,created_at FROM users WHERE id=$1',[userId]);
     if(!target.rowCount)return send(res,404,{error:'Usuario no encontrado.'});
     const result=await pool.query('SELECT s.id,s.name,s.category,s.price AS base_price,s.provider_price,s.price_markup,usp.price AS custom_price,COALESCE(usp.price,s.price) AS effective_price FROM services s LEFT JOIN user_service_prices usp ON usp.service_id=s.id AND usp.user_id=$1 WHERE s.active=TRUE ORDER BY s.category,s.name',[userId]);
-    return send(res,200,{user:cleanUser(target.rows[0]),services:result.rows.map(x=>({serviceId:x.id,name:x.name,category:x.category,basePrice:Number(x.base_price),providerPrice:x.provider_price==null?null:Number(x.provider_price),priceMarkup:Number(x.price_markup||0),providerSalePrice:x.provider_price==null?null:Number(x.provider_price)+Number(x.price_markup||0),customPrice:x.custom_price==null?null:Number(x.custom_price),price:Number(x.effective_price),hasOverride:x.custom_price!=null}))});
+    return send(res,200,{user:cleanUser(target.rows[0]),services:result.rows.map(x=>({serviceId:x.id,name:x.name,category:x.category,basePrice:Number(x.base_price),providerPrice:x.provider_price==null?null:Number(x.provider_price),priceMarkup:Number(x.price_markup||0),providerSalePrice:x.provider_price==null?null:Number(x.provider_price),customPrice:x.custom_price==null?null:Number(x.custom_price),price:Number(x.effective_price),hasOverride:x.custom_price!=null}))});
   }
   if(user.role==='admin'&&req.method==='PATCH'&&/^\/api\/admin\/users\/\d+\/service-prices\/\d+$/.test(p)) {
     const parts=p.split('/'),userId=parts[4],serviceId=parts[6],b=await body(req);
     const target=await pool.query('SELECT id FROM users WHERE id=$1',[userId]);if(!target.rowCount)return send(res,404,{error:'Usuario no encontrado.'});
     const service=await pool.query('SELECT id,provider_price FROM services WHERE id=$1',[serviceId]);if(!service.rowCount)return send(res,404,{error:'Servicio no encontrado.'});
     if(b.useGeneral===true){await pool.query('DELETE FROM user_service_prices WHERE user_id=$1 AND service_id=$2',[userId,serviceId]);return send(res,200,{ok:true,useGeneral:true});}
-    if(b.useProviderPrice===true){if(service.rows[0].provider_price==null)return send(res,400,{error:'Este servicio no tiene un costo de proveedor disponible.'});const applied=await pool.query(`INSERT INTO user_service_prices(user_id,service_id,price,updated_by) SELECT $1,s.id,s.provider_price+s.price_markup,$3 FROM services s WHERE s.id=$2 AND s.provider_price IS NOT NULL ON CONFLICT(user_id,service_id) DO UPDATE SET price=EXCLUDED.price,updated_by=EXCLUDED.updated_by,updated_at=NOW() RETURNING price`,[userId,serviceId,user.id]);return send(res,200,{ok:true,price:Number(applied.rows[0].price),useProviderPrice:true});}
+    if(b.useProviderPrice===true){if(service.rows[0].provider_price==null)return send(res,400,{error:'Este servicio no tiene un costo de proveedor disponible.'});const applied=await pool.query(`INSERT INTO user_service_prices(user_id,service_id,price,updated_by) SELECT $1,s.id,s.provider_price,$3 FROM services s WHERE s.id=$2 AND s.provider_price IS NOT NULL ON CONFLICT(user_id,service_id) DO UPDATE SET price=EXCLUDED.price,updated_by=EXCLUDED.updated_by,updated_at=NOW() RETURNING price`,[userId,serviceId,user.id]);return send(res,200,{ok:true,price:Number(applied.rows[0].price),useProviderPrice:true});}
     const price=Number(b.price);if(b.price===undefined||b.price===null||String(b.price).trim()===''||!Number.isFinite(price)||price<0||price>100000)return send(res,400,{error:'El precio personalizado debe estar entre $0 y $100,000 MXN.'});
     await pool.query('INSERT INTO user_service_prices(user_id,service_id,price,updated_by) VALUES($1,$2,$3,$4) ON CONFLICT(user_id,service_id) DO UPDATE SET price=EXCLUDED.price,updated_by=EXCLUDED.updated_by,updated_at=NOW()',[userId,serviceId,price,user.id]);
     return send(res,200,{ok:true,price});
@@ -690,10 +699,13 @@ async function route(req, res) {
   }
   if (user.role === 'admin' && req.method === 'PATCH' && /^\/api\/admin\/users\/\d+$/.test(p)) {
     const id=p.split('/').pop(), b=await body(req); const conn=await pool.connect();
-    try { await conn.query('BEGIN'); const found=await conn.query('SELECT id FROM users WHERE id=$1 FOR UPDATE',[id]); if(!found.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Usuario no encontrado.'});}
+    try { await conn.query('BEGIN'); const found=await conn.query('SELECT id,role,balance FROM users WHERE id=$1 FOR UPDATE',[id]); if(!found.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Usuario no encontrado.'});}
       if (b.role && !ROLES.includes(b.role)) {await conn.query('ROLLBACK');return send(res,400,{error:'Rol inválido.'});}
       if (String(id)===String(user.id)&&((b.role&&b.role!=='admin')||b.active===false)) {await conn.query('ROLLBACK');return send(res,400,{error:'No puedes quitarte el rol de administrador ni pausar tu propia cuenta.'});}
+       if(b.creditDelta!==undefined&&(found.rows[0].role==='admin'||b.role==='admin')){await conn.query('ROLLBACK');return send(res,400,{error:'Las cuentas de administrador no manejan saldo.'});}
+       if(b.role==='admin'&&found.rows[0].role!=='admin'){const pending=await conn.query("SELECT 1 FROM balance_topups WHERE user_id=$1 AND status='pending' LIMIT 1",[id]);if(pending.rowCount){await conn.query('ROLLBACK');return send(res,409,{error:'Resuelve las recargas pendientes antes de asignar el rol de administrador.'});}}
       if (b.role || typeof b.active === 'boolean') await conn.query('UPDATE users SET role=COALESCE($1,role),active=COALESCE($2,active) WHERE id=$3',[b.role || null,typeof b.active==='boolean'?b.active:null,id]);
+       if(b.role==='admin'&&found.rows[0].role!=='admin'&&Number(found.rows[0].balance)>0){const amount=Number(found.rows[0].balance);await conn.query('UPDATE users SET balance=0 WHERE id=$1',[id]);await conn.query("INSERT INTO credit_ledger(user_id,amount,kind,note,actor_id) VALUES($1,$2,'adjustment',$3,$4)",[id,-amount,'Saldo retirado al asignar el rol de administrador.',user.id]);}
       if (b.creditDelta !== undefined) { const delta=Number(b.creditDelta); if(!Number.isFinite(delta)||delta===0||Math.abs(delta)>100000){await conn.query('ROLLBACK');return send(res,400,{error:'Cantidad de créditos inválida.'});}
         const u=await conn.query('SELECT balance FROM users WHERE id=$1',[id]); if(Number(u.rows[0].balance)+delta<0){await conn.query('ROLLBACK');return send(res,400,{error:'El saldo no puede ser negativo.'});}
         await conn.query('UPDATE users SET balance=balance+$1 WHERE id=$2',[delta,id]); await conn.query('INSERT INTO credit_ledger(user_id,amount,kind,note,actor_id) VALUES($1,$2,$3,$4,$5)',[id,delta,delta>0?'credit':'adjustment',String(b.note||'Ajuste administrativo').slice(0,200),user.id]); }
