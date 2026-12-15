@@ -684,6 +684,17 @@ async function route(req, res) {
     const result=await pool.query('SELECT s.id,s.name,s.category,s.price AS base_price,s.provider_price,s.price_markup,usp.price AS custom_price,COALESCE(usp.price,s.price) AS effective_price FROM services s LEFT JOIN user_service_prices usp ON usp.service_id=s.id AND usp.user_id=$1 WHERE s.active=TRUE ORDER BY s.category,s.name',[userId]);
     return send(res,200,{user:cleanUser(target.rows[0]),services:result.rows.map(x=>({serviceId:x.id,name:x.name,category:x.category,basePrice:Number(x.base_price),providerPrice:x.provider_price==null?null:Number(x.provider_price),priceMarkup:Number(x.price_markup||0),providerSalePrice:x.provider_price==null?null:Number(x.provider_price),customPrice:x.custom_price==null?null:Number(x.custom_price),price:Number(x.effective_price),hasOverride:x.custom_price!=null}))});
   }
+  if(user.role==='admin'&&req.method==='PATCH'&&/^\/api\/admin\/users\/\d+\/provider-cost-prices$/.test(p)) {
+    const userId=p.split('/')[4],target=await pool.query('SELECT id,role FROM users WHERE id=$1',[userId]);
+    if(!target.rowCount)return send(res,404,{error:'Usuario no encontrado.'});
+    if(target.rows[0].role==='admin')return send(res,400,{error:'Las cuentas de administrador no manejan precios por usuario.'});
+    const applied=await pool.query(`INSERT INTO user_service_prices(user_id,service_id,price,updated_by)
+      SELECT $1,s.id,s.provider_price,$2 FROM services s
+      WHERE s.active=TRUE AND s.provider_price IS NOT NULL
+      ON CONFLICT(user_id,service_id) DO UPDATE SET price=EXCLUDED.price,updated_by=EXCLUDED.updated_by,updated_at=NOW()
+      RETURNING service_id`,[userId,user.id]);
+    return send(res,200,{ok:true,updated:applied.rowCount});
+  }
   if(user.role==='admin'&&req.method==='PATCH'&&/^\/api\/admin\/users\/\d+\/service-prices\/\d+$/.test(p)) {
     const parts=p.split('/'),userId=parts[4],serviceId=parts[6],b=await body(req);
     const target=await pool.query('SELECT id FROM users WHERE id=$1',[userId]);if(!target.rowCount)return send(res,404,{error:'Usuario no encontrado.'});
