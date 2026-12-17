@@ -1,6 +1,6 @@
 # Trámites Angelito · Portal para Render
 
-Portal web de solicitudes con registro, roles (`user`, `operator`, `admin`), créditos, catálogo DocMX, seguimiento de órdenes y descargas. Usa Node.js y PostgreSQL.
+Portal web de solicitudes con registro, roles (`user`, `admin`), créditos, catálogo DocMX, seguimiento de órdenes y descargas. Usa Node.js y PostgreSQL.
 
 ## Despliegue en Render
 
@@ -36,7 +36,7 @@ Portal web de solicitudes con registro, roles (`user`, `operator`, `admin`), cr�
 
 ## Portal y créditos
 
-- El administrador administra usuarios, roles, catálogo y créditos. También puede asignar un precio por servicio para cada usuario; sin ajuste se aplica el precio general. Los operadores pueden revisar solicitudes del portal.
+- El administrador administra usuarios, roles, catálogo y créditos. También puede asignar un precio por servicio para cada usuario; sin ajuste se aplica el precio general. El administrador puede revisar y gestionar todas las solicitudes; los usuarios solo consultan sus propias solicitudes.
 - En **Usuarios y roles**, el administrador puede revisar el saldo, gasto neto e historial de movimientos de cada cuenta.
 - El registro crea cuentas `user` con saldo inicial cero. Los créditos pueden asignarse manualmente o recargarse desde **Créditos** mediante Stripe.
 - Los formularios informan que los datos se guardan en el historial y limitan su acceso según los roles. Configura una política de privacidad y concede acceso solo a las cuentas operativas necesarias.
