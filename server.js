@@ -15,7 +15,7 @@ const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SEC
 const PORT = Number(process.env.PORT || 3000);
 const SECRET = process.env.SESSION_SECRET;
 if (!SECRET || SECRET.length < 32) throw new Error('SESSION_SECRET debe tener al menos 32 caracteres.');
-const ROLES = ['user', 'operator', 'admin'];
+const ROLES = ['user', 'admin'];
 const STATUSES = ['pending', 'processing', 'completed', 'failed', 'cancelled'];
 const DOCMX_PRICE_MARKUP = 6;
 
@@ -27,6 +27,9 @@ async function init() {
       balance NUMERIC(12,2) NOT NULL DEFAULT 0 CHECK (balance >= 0), active BOOLEAN NOT NULL DEFAULT TRUE,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+    UPDATE users SET role='user' WHERE role='operator';
+    ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('user','admin'));
     CREATE TABLE IF NOT EXISTS services (
       id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'General',
       description TEXT NOT NULL DEFAULT '', price NUMERIC(12,2) NOT NULL CHECK (price >= 0), provider_price NUMERIC(12,2), price_override BOOLEAN NOT NULL DEFAULT FALSE,
@@ -487,7 +490,7 @@ async function route(req, res) {
     return send(res, 200, { services: r.rows.map(x => ({ id:x.id,name:x.name,category:x.category,description:x.description,price:Number(x.effective_price),eta:x.eta,provider_service_id:x.provider_service_id,form_fields:x.form_fields,no_form_data_required:Boolean(x.provider_service_id&&Object.hasOwn(DOCMX_FORM_FIELDS,String(x.provider_service_id).toLowerCase())&&DOCMX_FORM_FIELDS[String(x.provider_service_id).toLowerCase()].length===0),...(user.role==='admin'?{basePrice:Number(x.base_price),providerPrice:x.provider_price==null?null:Number(x.provider_price),providerSalePrice:x.provider_price==null?null:Number(x.provider_price)+Number(x.price_markup||0),priceOverride:x.price_override}: {}) })) });
   }
   if (req.method === 'GET' && p === '/api/orders') {
-    const admin = requireRole(user, ['admin','operator']);
+    const admin = requireRole(user, ['admin']);
     const r = admin
       ? await pool.query('SELECT o.*,u.name AS customer_name FROM orders o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC LIMIT 200')
       : await pool.query('SELECT * FROM orders WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100', [user.id]);
@@ -535,7 +538,7 @@ async function route(req, res) {
     }catch(err){await pool.query("UPDATE balance_topups SET status='failed' WHERE id=$1 AND status='pending' AND mercadopago_preference_id IS NULL",[topupId]).catch(()=>{});console.error('Mercado Pago preference creation failed',{status:err.providerStatus||0,code:err.code||'unknown'});return send(res,502,{error:'No se pudo iniciar el pago con Mercado Pago. Inténtalo de nuevo.'})}
   }
   if(req.method==='GET'&&/^\/api\/orders\/\d+\/documents\/\d+\/download$/.test(p)){
-    const [,orderId,indexText]=p.match(/^\/api\/orders\/(\d+)\/documents\/(\d+)\/download$/),manager=requireRole(user,['admin','operator']);
+    const [,orderId,indexText]=p.match(/^\/api\/orders\/(\d+)\/documents\/(\d+)\/download$/),manager=requireRole(user,['admin']);
     const found=await pool.query('SELECT * FROM orders WHERE id=$1',[orderId]);
     if(!found.rowCount||(!manager&&String(found.rows[0].user_id)!==String(user.id)))return send(res,404,{error:'Solicitud no encontrada.'});
     const order=found.rows[0],index=Number(indexText),documentUrl=orderDocumentUrls(order)[index];
@@ -565,7 +568,7 @@ async function route(req, res) {
     }catch(err){if(!res.headersSent)return send(res,502,{error:'No se pudo descargar el documento. Vuelve a intentarlo.'});res.destroy(err);return;}
   }
   if(req.method==='GET'&&/^\/api\/orders\/\d+$/.test(p)){
-    const id=p.split('/').pop(),manage=requireRole(user,['admin','operator']),found=await pool.query('SELECT o.*,s.provider_service_id FROM orders o JOIN services s ON s.id=o.service_id WHERE o.id=$1',[id]);
+    const id=p.split('/').pop(),manage=requireRole(user,['admin']),found=await pool.query('SELECT o.*,s.provider_service_id FROM orders o JOIN services s ON s.id=o.service_id WHERE o.id=$1',[id]);
     if(!found.rowCount||(!manage&&String(found.rows[0].user_id)!==String(user.id)))return send(res,404,{error:'Solicitud no encontrada.'});
     let order=found.rows[0];if(!order.provider_service_id||['completed','failed','cancelled'].includes(order.status))return send(res,200,{order:publicOrder(order)});if(!order.provider_order_id&&docmxQueuedIds.has(String(order.id)))return send(res,200,{order:publicOrder(order),queued:true});
     const lastCheck=order.provider_checked_at?new Date(order.provider_checked_at).getTime():0,remaining=Math.ceil((lastCheck+30000-Date.now())/1000);
@@ -578,7 +581,7 @@ async function route(req, res) {
     }catch(err){await pool.query('UPDATE orders SET provider_checked_at=NOW(),updated_at=NOW() WHERE id=$1',[order.id]);return send(res,err.status===429?429:502,{error:err.message,retryable:Boolean(err.retryable),retry_after:err.retryAfter||0,order:publicOrder(order)},err.retryAfter?{'retry-after':String(err.retryAfter)}:{});}
   }
   if(req.method==='DELETE'&&/^\/api\/orders\/\d+$/.test(p)){
-    const id=p.split('/').pop(),manage=requireRole(user,['admin','operator']),conn=await pool.connect();let order;
+    const id=p.split('/').pop(),manage=requireRole(user,['admin']),conn=await pool.connect();let order;
     try{const found=await conn.query('SELECT o.*,s.provider_service_id FROM orders o JOIN services s ON s.id=o.service_id WHERE o.id=$1',[id]);if(!found.rowCount||(!manage&&String(found.rows[0].user_id)!==String(user.id)))return send(res,404,{error:'Solicitud no encontrada.'});order=found.rows[0];}finally{conn.release();}
     if(order.status!=='pending')return send(res,409,{error:'Solo se pueden cancelar solicitudes pendientes.'});
     if(order.provider_service_id){
@@ -750,7 +753,7 @@ async function route(req, res) {
     if(typeof b.active==='boolean'){const r=await pool.query('UPDATE services SET active=$1 WHERE id=$2 RETURNING id',[b.active,id]);return r.rowCount?send(res,200,{ok:true}):send(res,404,{error:'Servicio no encontrado.'});}
     return send(res,400,{error:'No hay cambios para guardar.'});
   }
-  if (requireRole(user,['admin','operator']) && req.method === 'PATCH' && /^\/api\/admin\/orders\/\d+$/.test(p)) {
+  if (requireRole(user,['admin']) && req.method === 'PATCH' && /^\/api\/admin\/orders\/\d+$/.test(p)) {
     const id=p.split('/').pop(),b=await body(req); if(!STATUSES.includes(b.status)) return send(res,400,{error:'Estado inválido.'});
     const conn=await pool.connect(); try { await conn.query('BEGIN'); const q=await conn.query('SELECT o.*,s.provider_service_id FROM orders o JOIN services s ON s.id=o.service_id WHERE o.id=$1 FOR UPDATE OF o',[id]); if(!q.rowCount){await conn.query('ROLLBACK');return send(res,404,{error:'Solicitud no encontrada.'});} const o=q.rows[0];
       if(o.provider_service_id){await conn.query('ROLLBACK');return send(res,409,{error:'El estado de esta solicitud se actualiza con el webhook o consultando la orden.'});}
