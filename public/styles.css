@@ -384,3 +384,65 @@ footer{border-color:#e6ebf1;color:#8490a3}
 .brand{gap:12px}
 .brand-dark .brand-logo{width:48px;height:48px}
 @media(max-width:700px){.mobile-brand .brand-logo{width:34px;height:34px;border-radius:9px}.sidebar>.brand .brand-logo{width:40px;height:40px}}
+
+
+/* Tema iOS moderno: superficies suaves, tipografia del sistema y controles redondeados */
+:root{
+ --ink:#172033;--muted:#7b8798;--line:#e7ebf2;--green:#1677e8;--mint:#eaf3ff;
+ --dark:#111827;--bg:#f3f5f9;--white:#fff;--shadow:0 8px 28px rgba(25,45,80,.07);
+}
+body{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",sans-serif;background:var(--bg);color:var(--ink);letter-spacing:-.01em}
+.sidebar{background:rgba(17,24,39,.97);backdrop-filter:blur(22px);box-shadow:8px 0 30px #10182812}
+.brand{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;letter-spacing:-.5px}
+.brand-logo{border-radius:14px;background:#fff}
+.nav-item{border-radius:13px;transition:background .18s,color .18s}
+.nav-item.active{background:linear-gradient(110deg,#287fe8,#48a5f5);color:#fff;box-shadow:0 6px 16px #1677e833}
+.topbar{background:rgba(255,255,255,.82);backdrop-filter:blur(20px);border-color:#e9edf3}
+.content{padding-top:34px}
+.page-heading h1,.welcome h2,.section-title h3,.market-section-title h2,.service-info-card h1{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Display","Segoe UI",sans-serif;letter-spacing:-.7px}
+.page-heading h1{font-size:28px;font-weight:750}
+.eyebrow{color:#4388d8;letter-spacing:1px}
+.card,.stat-card,.service-card,.quick-card,.table-wrap,.signature-card,.service-info-card{border:1px solid rgba(225,231,240,.9);border-radius:18px;box-shadow:0 7px 24px rgba(28,48,78,.055)}
+.stat-card,.quick-card{transition:transform .18s,box-shadow .18s}
+.stat-card:hover,.quick-card:hover{transform:translateY(-2px);box-shadow:0 13px 28px rgba(28,48,78,.09)}
+.button{border-radius:12px;font-weight:650;min-height:42px;transition:transform .16s,box-shadow .16s,background .16s}
+.button.primary{background:linear-gradient(135deg,#1677e8,#3899f5);box-shadow:0 6px 15px #1677e82b}
+.button.primary:hover{background:linear-gradient(135deg,#0868d6,#2589ec);box-shadow:0 9px 19px #1677e83b}
+.button.secondary{background:#fff;border-color:#e4e9f1;color:#34435a}
+.input,.search input,.field input,.field textarea,.field select{border-radius:12px;border-color:#e2e8f0;background:#fff;min-height:43px}
+.input:focus,.search input:focus,.field input:focus,.field textarea:focus,.field select:focus{border-color:#73adf2;box-shadow:0 0 0 4px #398ee51a}
+.welcome{border-radius:22px;background:radial-gradient(circle at 85% 15%,#5bb7ff55,transparent 32%),linear-gradient(120deg,#12366b,#176fc1 65%,#278bdc);box-shadow:0 14px 32px #145da52b}
+.welcome .eyebrow{color:#c7e4ff}
+.welcome p{color:#e0efff}
+.welcome:after{border-color:#ffffff20}
+.stat-icon,.quick-icon,.balance-gem{border-radius:12px;background:#eaf3ff;color:#287bd4}
+.service-card{border-radius:17px;padding:19px}
+.service-card:hover{border-color:#b9d8fa;box-shadow:0 14px 30px #173c6814}
+.service-category{color:#3985d5}
+.service-foot{border-color:#edf0f5}
+.pill{border-radius:999px}
+.data-table th{background:#f7f9fc;color:#77859a}
+.data-table td{border-color:#eef1f6}
+.modal{border-radius:20px;box-shadow:0 24px 80px #10182835}
+.close{border-radius:10px;background:#f1f4f8}
+.toast{border-radius:13px;background:#172b45}
+.balance-banner{border-radius:17px;background:linear-gradient(110deg,#e9f3ff,#f1f7ff)}
+.market-hero{border-radius:23px}
+.market-search input,.market-search .button{border-radius:14px}
+.market-category{border-radius:999px}
+.market-category.active{background:#e8f3ff;color:#126acb;border-color:#c7e1ff}
+.market-card{border-radius:19px}
+.market-card-action{border-radius:12px;background:linear-gradient(120deg,#1677e8,#399af4);border:0}
+.auth-art{background:radial-gradient(ellipse at 80% 15%,#348ee8 0%,transparent 42%),linear-gradient(145deg,#101d32,#174d83)}
+.auth-message .eyebrow{color:#b9dcff}
+.auth-panel{background:linear-gradient(145deg,#fff,#f8faff)}
+.auth-box .field input{border-radius:13px}
+@media(max-width:700px){
+ .sidebar{background:rgba(17,24,39,.97);box-shadow:0 -5px 24px #10182820}
+ .topbar{background:rgba(255,255,255,.9)}
+ .content{padding-top:22px}
+ .page-heading h1{font-size:24px}
+ .welcome{border-radius:18px}
+ .stat-card,.quick-card,.service-card{border-radius:15px}
+ .modal{border-radius:20px 20px 0 0}
+}
