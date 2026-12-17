@@ -377,3 +377,10 @@ footer{border-color:#e6ebf1;color:#8490a3}
 .market-document-fotos{background:linear-gradient(135deg,#432b37,#d44d78 64%,#9f3859)}
 .market-document-streaming{background:linear-gradient(135deg,#261f46,#6650c7 64%,#47358e)}
 .market-document-tramites{background:linear-gradient(135deg,#17372f,#2d8d6c 64%,#1a644d)}
+
+
+/* Presentación refinada del logotipo original de Trámites Angelito */
+.brand-logo{width:46px;height:46px;object-fit:contain;padding:3px;border-radius:12px;background:#fff;filter:contrast(1.08) brightness(1.06);box-shadow:0 2px 9px #071b141f}
+.brand{gap:12px}
+.brand-dark .brand-logo{width:48px;height:48px}
+@media(max-width:700px){.mobile-brand .brand-logo{width:34px;height:34px;border-radius:9px}.sidebar>.brand .brand-logo{width:40px;height:40px}}
